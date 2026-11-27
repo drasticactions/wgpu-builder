@@ -34,7 +34,7 @@ MACOS_DEPLOYMENT_TARGET = "13.0"
 
 def run(args, cwd=None, env=None, capture=False):
     result = subprocess.run([str(a) for a in args], cwd=cwd, env=env, check=True, text=True,
-                            stdout=subprocess.PIPE if capture else None)
+                            encoding="utf-8", stdout=subprocess.PIPE if capture else None)
     return result.stdout if capture else None
 
 
@@ -93,7 +93,7 @@ def copy_licenses(target, dest):
         for license in found:
             if license.is_file():
                 shutil.copy2(license, dest / f"{package['name']}-{package['version']}-{license.name}")
-    (dest / "packages.txt").write_text("".join(
+    (dest / "packages.txt").write_text(encoding="utf-8", data="".join(
         f"{packages[i]['name']} {packages[i]['version']} {packages[i].get('license') or ''}\n"
         for i in sorted(seen, key=lambda i: packages[i]["name"])))
 
@@ -121,7 +121,7 @@ def package(os_name, arch, tag, sha, version, target, out):
             "libraries": libraries, "patches": patches, "host": platform.machine()}
     if os_name == "macos":
         info["macos_deployment_target"] = MACOS_DEPLOYMENT_TARGET
-    (stage / "build-info.json").write_text(json.dumps(info, indent=2) + "\n")
+    (stage / "build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     RELEASE.mkdir(exist_ok=True)
     archive = RELEASE / f"{name}.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
