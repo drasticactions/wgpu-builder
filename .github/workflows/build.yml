@@ -1,0 +1,125 @@
+name: Build wgpu-native
+
+on:
+  workflow_dispatch:
+    inputs:
+      wgpu:
+        description: "wgpu-native version: a release tag (v29.0.1.1) or a full commit SHA"
+        required: true
+        default: "v29.0.1.1"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve ${{ inputs.wgpu }}
+        id: version
+        env:
+          REF: ${{ inputs.wgpu }}
+        run: python3 scripts/fetch-wgpu.py --ref "$REF" --resolve-only --github-output
+
+      - name: Check that the release does not exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::Release $TAG already exists"
+            exit 1
+          fi
+
+  build:
+    name: ${{ matrix.os }} ${{ matrix.arch }}
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: x64
+            runner: ubuntu-22.04
+          - os: linux
+            arch: arm64
+            runner: ubuntu-22.04-arm
+          - os: macos
+            arch: arm64
+            runner: macos-15
+          - os: windows
+            arch: x64
+            runner: windows-2025
+          - os: windows
+            arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install libclang
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
+      - name: Fetch wgpu-native
+        run: python scripts/fetch-wgpu.py --ref "${{ needs.resolve.outputs.sha }}"
+
+      - name: Build
+        run: >
+          python scripts/build.py ${{ matrix.os }} ${{ matrix.arch }}
+          --tag "${{ needs.resolve.outputs.tag }}" --sha "${{ needs.resolve.outputs.sha }}"
+          --version "${{ needs.resolve.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wgpu-${{ matrix.os }}-${{ matrix.arch }}
+          path: release/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Release
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "wgpu-*"
+          path: release
+          merge-multiple: true
+
+      - name: Checksums and manifest
+        env:
+          REF: ${{ inputs.wgpu }}
+        run: >
+          python3 scripts/make-release.py release
+          --tag "${{ needs.resolve.outputs.tag }}"
+          --version "${{ needs.resolve.outputs.version }}"
+          --sha "${{ needs.resolve.outputs.sha }}"
+          --ref "$REF"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: >
+          gh release create "$TAG" release/*.tar.gz release/SHA256SUMS release/manifest.json
+          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "wgpu-native $TAG" --notes-file release/release-notes.md

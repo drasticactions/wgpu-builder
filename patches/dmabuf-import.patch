@@ -1,0 +1,157 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3e218bb..946fe9f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1171,6 +1171,7 @@ dependencies = [
+ name = "wgpu-native"
+ version = "0.0.0"
+ dependencies = [
++ "ash",
+  "bindgen",
+  "bitflags",
+  "log",
+diff --git a/Cargo.toml b/Cargo.toml
+index dde9a8c..e632254 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -107,6 +107,7 @@ workspace = true
+ 
+ [target.'cfg(all(unix, not(target_os = "ios"), not(target_os = "macos")))'.dependencies]
+ hal = { workspace = true, features = ["renderdoc"] }
++ash = "0.38"
+ 
+ [target.'cfg(windows)'.dependencies]
+ hal = { workspace = true, features = ["dx12", "renderdoc"] }
+diff --git a/ffi/wgpu.h b/ffi/wgpu.h
+index 4f7d4e0..d57e07c 100644
+--- a/ffi/wgpu.h
++++ b/ffi/wgpu.h
+@@ -1521,6 +1521,7 @@ extern "C"
+      * Returns NULL when the active backend is not Metal or when the handle is unavailable.
+      */
+     void *wgpuTextureGetNativeMetalTexture(WGPUTexture texture);
++    WGPUBuffer wgpuDeviceImportDmaBufBuffer(WGPUDevice device, int fd, uint64_t size, WGPUBufferUsage usage);
+ 
+     void wgpuRenderPassEncoderMultiDrawIndirect(WGPURenderPassEncoder encoder, WGPUBuffer buffer, uint64_t offset, uint32_t count);
+     void wgpuRenderPassEncoderMultiDrawIndexedIndirect(WGPURenderPassEncoder encoder, WGPUBuffer buffer, uint64_t offset, uint32_t count);
+diff --git a/src/lib.rs b/src/lib.rs
+index ba92673..4d064ff 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4870,3 +4870,116 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderWriteTimestamp(
+         ),
+     }
+ }
++
++/// Imports a Linux dma-buf (`fd`, `size` bytes) as a buffer, on a Vulkan device that enabled
++/// `VK_KHR_external_memory_fd` and `VK_EXT_external_memory_dma_buf`. The caller keeps `fd` (it is
++/// duplicated). Null when the device is not a Vulkan one, lacks the extensions, or the import fails.
++#[no_mangle]
++pub unsafe extern "C" fn wgpuDeviceImportDmaBufBuffer(
++    device: native::WGPUDevice,
++    fd: i32,
++    size: u64,
++    usage: native::WGPUBufferUsage,
++) -> native::WGPUBuffer {
++    #[cfg(all(unix, not(target_os = "ios"), not(target_os = "macos"), feature = "vulkan"))]
++    {
++        use ash::{ext, khr, vk};
++        use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd};
++
++        let device_ref = device.as_ref().expect("invalid device");
++        let (device_id, context, error_sink) =
++            (device_ref.id, &device_ref.context, &device_ref.error_sink);
++        let hal_buffer = {
++            let Some(hal_device) = context.device_as_hal::<hal::api::Vulkan>(device_id) else {
++                return std::ptr::null();
++            };
++            let extensions = hal_device.enabled_device_extensions();
++            if !extensions.contains(&khr::external_memory_fd::NAME)
++                || !extensions.contains(&ext::external_memory_dma_buf::NAME)
++            {
++                return std::ptr::null();
++            }
++            let raw = hal_device.raw_device();
++            let instance = hal_device.shared_instance().raw_instance();
++            let memory_fd = khr::external_memory_fd::Device::new(instance, raw);
++            let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
++
++            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
++            let info = vk::BufferCreateInfo::default()
++                .size(size)
++                .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
++                .sharing_mode(vk::SharingMode::EXCLUSIVE)
++                .push_next(&mut external);
++            let Ok(buffer) = raw.create_buffer(&info, None) else {
++                return std::ptr::null();
++            };
++            let requirements = raw.get_buffer_memory_requirements(buffer);
++            let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
++            if memory_fd
++                .get_memory_fd_properties(handle_type, fd, &mut fd_properties)
++                .is_err()
++            {
++                raw.destroy_buffer(buffer, None);
++                return std::ptr::null();
++            }
++            let bits = requirements.memory_type_bits & fd_properties.memory_type_bits;
++            let Some(type_index) = (0..32u32).find(|i| bits & (1 << i) != 0) else {
++                raw.destroy_buffer(buffer, None);
++                return std::ptr::null();
++            };
++            let Ok(owned) = BorrowedFd::borrow_raw(fd).try_clone_to_owned() else {
++                raw.destroy_buffer(buffer, None);
++                return std::ptr::null();
++            };
++            let raw_fd = owned.into_raw_fd();
++            let mut import = vk::ImportMemoryFdInfoKHR::default()
++                .handle_type(handle_type)
++                .fd(raw_fd);
++            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
++            let allocate = vk::MemoryAllocateInfo::default()
++                .allocation_size(requirements.size)
++                .memory_type_index(type_index)
++                .push_next(&mut import)
++                .push_next(&mut dedicated);
++            let memory = match raw.allocate_memory(&allocate, None) {
++                Ok(memory) => memory,
++                Err(_) => {
++                    // The import failed, so the descriptor is still ours.
++                    drop(std::os::fd::OwnedFd::from_raw_fd(raw_fd));
++                    raw.destroy_buffer(buffer, None);
++                    return std::ptr::null();
++                }
++            };
++            if raw.bind_buffer_memory(buffer, memory, 0).is_err() {
++                raw.free_memory(memory, None);
++                raw.destroy_buffer(buffer, None);
++                return std::ptr::null();
++            }
++            hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, requirements.size)
++        };
++
++        let desc = wgt::BufferDescriptor {
++            label: None,
++            size,
++            usage: from_u64_bits(usage).expect("invalid buffer usage"),
++            mapped_at_creation: false,
++        };
++        let (buffer_id, error) =
++            context.create_buffer_from_hal::<hal::api::Vulkan>(hal_buffer, device_id, &desc, None);
++        if let Some(cause) = error {
++            handle_error(error_sink, cause, None, "wgpuDeviceImportDmaBufBuffer");
++        }
++
++        Arc::into_raw(Arc::new(WGPUBufferImpl {
++            context: context.clone(),
++            id: buffer_id,
++            error_sink: error_sink.clone(),
++            data: BufferData { usage, size },
++        }))
++    }
++    #[cfg(not(all(unix, not(target_os = "ios"), not(target_os = "macos"), feature = "vulkan")))]
++    {
++        let _ = (device, fd, size, usage);
++        std::ptr::null()
++    }
++}

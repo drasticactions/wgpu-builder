@@ -485,3 +485,8 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+/wgpu-native/
+/release/
+/toolchains/
+/stage/
