@@ -1,0 +1,369 @@
+diff --git a/src/conv.rs b/src/conv.rs
+index f7e51f9..ccf80fc 100644
+--- a/src/conv.rs
++++ b/src/conv.rs
+@@ -1753,8 +1753,7 @@ pub fn map_bind_group_layout_entry(
+     wgt::BindGroupLayoutEntry {
+         ty,
+         binding: entry.binding,
+-        visibility: from_u64_bits(entry.visibility)
+-            .expect("invalid visibility for bind group layout entry"),
++        visibility: retain_u64_bits(entry.visibility),
+         count: extras.and_then(|v| NonZeroU32::new(v.count)),
+     }
+ }
+@@ -2057,6 +2056,11 @@ pub fn map_sampler_border_color_extras(
+     }
+ }
+ 
++/// Flags with unknown bits kept, so that wgpu-core reports them as validation errors.
++pub fn retain_u64_bits<T: bitflags::Flags<Bits = u32>>(value: u64) -> T {
++    T::from_bits_retain(u32::try_from(value).unwrap_or(u32::MAX))
++}
++
+ pub fn from_u64_bits<T: bitflags::Flags<Bits = u32>>(value: u64) -> Option<T> {
+     if value > u32::MAX.into() {
+         return None;
+diff --git a/src/lib.rs b/src/lib.rs
+index fab9c49..cec6790 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,7 +21,7 @@ use std::{
+ };
+ use utils::{
+     get_base_device_limits_from_adapter_limits, make_slice, str_into_string_view,
+-    string_view_into_label, string_view_into_str, texture_format_has_depth,
++    string_view_into_label, string_view_into_str,
+ };
+ use wgc::{
+     command::{bundle_ffi, ComputePass, RenderPass},
+@@ -187,9 +187,8 @@ impl Drop for WGPUDeviceImpl {
+             let context = &self.context;
+ 
+             // pre v27 this would wait for 60 seconds instead of waiting indefinitely
+-            match context.device_poll(self.id, wgt::PollType::wait_indefinitely()) {
+-                Ok(_) => (),
+-                Err(err) => handle_error_fatal(err, "WGPUDeviceImpl::drop"),
++            if let Err(err) = context.device_poll(self.id, wgt::PollType::wait_indefinitely()) {
++                log::warn!("Error in WGPUDeviceImpl::drop: {}", format_error(&err));
+             }
+ 
+             context.device_drop(self.id);
+@@ -598,6 +597,18 @@ fn format_error(err: &(impl error::Error + 'static)) -> String {
+     format!("Validation Error\n\nCaused by:\n{}", output)
+ }
+ 
++/// An argument that webgpu.h allows but WebGPU rejects with a validation error.
++#[derive(Debug)]
++struct InvalidArgument(&'static str);
++
++impl std::fmt::Display for InvalidArgument {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(self.0)
++    }
++}
++
++impl error::Error for InvalidArgument {}
++
+ fn handle_error_fatal(
+     cause: impl error::Error + Send + Sync + 'static,
+     operation: &'static str,
+@@ -972,7 +983,10 @@ pub unsafe extern "C" fn wgpuBufferGetConstMappedRange(
+         },
+     ) {
+         Ok((ptr, _)) => ptr,
+-        Err(err) => handle_error_fatal(err, "wgpuBufferGetConstMappedRange"),
++        Err(err) => {
++            log::warn!("Error in wgpuBufferGetConstMappedRange: {}", format_error(&err));
++            return std::ptr::null_mut();
++        }
+     };
+ 
+     buf.as_ptr()
+@@ -998,7 +1012,10 @@ pub unsafe extern "C" fn wgpuBufferGetMappedRange(
+         },
+     ) {
+         Ok((ptr, _)) => ptr,
+-        Err(err) => handle_error_fatal(err, "wgpuBufferGetMappedRange"),
++        Err(err) => {
++            log::warn!("Error in wgpuBufferGetMappedRange: {}", format_error(&err));
++            return std::ptr::null_mut();
++        }
+     };
+ 
+     buf.as_ptr()
+@@ -1031,12 +1048,24 @@ pub unsafe extern "C" fn wgpuBufferMapAsync(
+     let callback = callback_info.callback.expect("invalid callback");
+     let userdata = new_userdata!(callback_info);
+ 
++    let host = match mode as native::WGPUMapMode {
++        native::WGPUMapMode_Write => wgc::device::HostMap::Write,
++        native::WGPUMapMode_Read => wgc::device::HostMap::Read,
++        _ => {
++            let cause = InvalidArgument("the map mode must be exactly READ or WRITE");
++            let message = cause.to_string();
++            handle_error(error_sink, cause, None, "wgpuBufferMapAsync");
++            callback(
++                native::WGPUMapAsyncStatus_Error,
++                str_into_string_view(&message),
++                userdata.get_1(),
++                userdata.get_2(),
++            );
++            return NULL_FUTURE;
++        }
++    };
+     let operation = wgc::resource::BufferMapOperation {
+-        host: match mode as native::WGPUMapMode {
+-            native::WGPUMapMode_Write => wgc::device::HostMap::Write,
+-            native::WGPUMapMode_Read => wgc::device::HostMap::Read,
+-            _ => panic!("invalid map mode"),
+-        },
++        host,
+         callback: Some(Box::new(move |result: resource::BufferAccessResult| {
+             let (status, message) = match result {
+                 Ok(()) => (native::WGPUMapAsyncStatus_Success, String::default()),
+@@ -1291,7 +1320,6 @@ pub unsafe extern "C" fn wgpuCommandEncoderClearBuffer(
+         buffer_id,
+         offset,
+         match size {
+-            0 => panic!("invalid size"),
+             conv::WGPU_WHOLE_SIZE => None,
+             _ => Some(size),
+         },
+@@ -1321,13 +1349,11 @@ pub unsafe extern "C" fn wgpuCommandEncoderClearTexture(
+             aspect: conv::map_texture_aspect(range.aspect).unwrap_or(wgt::TextureAspect::All),
+             base_mip_level: range.baseMipLevel,
+             mip_level_count: match range.mipLevelCount {
+-                0 => panic!("invalid mipLevelCount"),
+                 native::WGPU_MIP_LEVEL_COUNT_UNDEFINED => None,
+                 _ => Some(range.mipLevelCount),
+             },
+             base_array_layer: range.baseArrayLayer,
+             array_layer_count: match range.arrayLayerCount {
+-                0 => panic!("invalid arrayLayerCount"),
+                 native::WGPU_ARRAY_LAYER_COUNT_UNDEFINED => None,
+                 _ => Some(range.arrayLayerCount),
+             },
+@@ -1981,7 +2007,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateBuffer(
+     let desc = wgt::BufferDescriptor {
+         label: string_view_into_label(descriptor.label),
+         size: descriptor.size,
+-        usage: from_u64_bits(descriptor.usage).expect("invalid buffer usage"),
++        usage: conv::retain_u64_bits(descriptor.usage),
+         mapped_at_creation: descriptor.mappedAtCreation != 0,
+     };
+ 
+@@ -2248,9 +2274,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
+                             }
+                             native::WGPUVertexStepMode_Vertex => wgt::VertexStepMode::Vertex,
+                             native::WGPUVertexStepMode_Instance => wgt::VertexStepMode::Instance,
+-                            | native::WGPUVertexStepMode_Undefined => {
+-                                panic!("Unused vertex buffers are currently not supported in vertex buffer layout. Instead, use a vertex buffer with no attributes and a defined vertex step mode.")
+-                            }
++                            | native::WGPUVertexStepMode_Undefined => wgt::VertexStepMode::Vertex,
+                             _ => panic!("invalid vertex step mode for vertex buffer layout"),
+                         },
+                         attributes: Cow::Owned(
+@@ -2275,18 +2299,13 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
+             let format = conv::map_texture_format(desc.format)
+                 .expect("invalid texture format for depth stencil state");
+ 
+-            // Validation per spec.
+-            if texture_format_has_depth(format) {
+-                if desc.depthWriteEnabled == native::WGPUOptionalBool_Undefined {
+-                    panic!("Depth write not specified for depth format")
+-                }
+-            } else if desc.depthWriteEnabled == native::WGPUOptionalBool_True {
+-                panic!("Depth write enabled for non-depth format")
+-            }
+-
+             wgt::DepthStencilState {
+                 format,
+-                depth_write_enabled: Some(desc.depthWriteEnabled == native::WGPUOptionalBool_True),
++                depth_write_enabled: match desc.depthWriteEnabled {
++                    native::WGPUOptionalBool_True => Some(true),
++                    native::WGPUOptionalBool_False => Some(false),
++                    _ => None,
++                },
+                 // TODO: Is validation correct if we return always for undefined depth compare?
+                 depth_compare: Some(
+                     conv::map_compare_function(desc.depthCompare)
+@@ -2348,7 +2367,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
+                                             alpha: conv::map_blend_component(blend.alpha),
+                                         }
+                                     }),
+-                                    write_mask: from_u64_bits(color_target.writeMask).unwrap(),
++                                    write_mask: conv::retain_u64_bits(color_target.writeMask),
+                                 }
+                             })
+                         })
+@@ -2543,8 +2562,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
+             .unwrap_or(wgt::TextureDimension::D2),
+         format: conv::map_texture_format(descriptor.format)
+             .expect("invalid texture format for texture descriptor"),
+-        usage: from_u64_bits(descriptor.usage)
+-            .expect("invalid texture usage for texture descriptor"),
++        usage: conv::retain_u64_bits(descriptor.usage),
+         view_formats: make_slice(descriptor.viewFormats, descriptor.viewFormatCount)
+             .iter()
+             .map(|v| {
+@@ -2837,11 +2855,8 @@ pub unsafe extern "C" fn wgpuInstanceProcessEvents(instance: native::WGPUInstanc
+     let instance = instance.as_ref().expect("invalid instance");
+     let context = &instance.context;
+ 
+-    match context.poll_all_devices(false) {
+-        Ok(_queue_empty) => (),
+-        Err(cause) => {
+-            handle_error_fatal(cause, "wgpuInstanceProcessEvents");
+-        }
++    if let Err(cause) = context.poll_all_devices(false) {
++        log::warn!("Error in wgpuInstanceProcessEvents: {}", format_error(&cause));
+     }
+ }
+ 
+@@ -3072,9 +3087,9 @@ pub unsafe extern "C" fn wgpuQueueSubmit(
+     command_count: usize,
+     commands: *const native::WGPUCommandBuffer,
+ ) {
+-    let (queue_id, context) = {
++    let (queue_id, context, error_sink) = {
+         let queue = queue.as_ref().expect("invalid queue");
+-        (queue.queue.id, &queue.queue.context)
++        (queue.queue.id, &queue.queue.context, &queue.error_sink)
+     };
+ 
+     let command_buffers = make_slice(commands, command_count)
+@@ -3086,8 +3101,8 @@ pub unsafe extern "C" fn wgpuQueueSubmit(
+         })
+         .collect::<SmallVec<[_; 4]>>();
+ 
+-    if let Err(cause) = context.queue_submit(queue_id, &command_buffers) {
+-        handle_error_fatal(cause.1, "wgpuQueueSubmit");
++    if let Err((_, cause)) = context.queue_submit(queue_id, &command_buffers) {
++        handle_error(error_sink, cause, None, "wgpuQueueSubmit");
+     }
+ }
+ 
+@@ -3782,17 +3797,17 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetIndexBuffer(
+     size: u64,
+ ) {
+     let pass = pass.as_ref().expect("invalid render pass");
+-    let buffer_id = buffer.as_ref().expect("invalid buffer").id;
++    let buffer = buffer.as_ref().expect("invalid buffer");
++    let buffer_id = buffer.id;
+     let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
+ 
+     match pass.context.render_pass_set_index_buffer(
+         encoder,
+         buffer_id,
+         conv::map_index_format(index_format).expect("invalid index format"),
+-        offset,
++        if size == 0 { offset.max(buffer.data.size) } else { offset },
+         match size {
+-            0 => panic!("invalid size"),
+-            conv::WGPU_WHOLE_SIZE => None,
++            0 | conv::WGPU_WHOLE_SIZE => None,
+             _ => Some(NonZeroU64::new_unchecked(size)),
+         },
+     ) {
+@@ -3889,17 +3904,17 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetVertexBuffer(
+ ) {
+     let pass = pass.as_ref().expect("invalid render pass");
+     // TODO: as per webgpu.h buffer is nullable
+-    let buffer_id = buffer.as_ref().expect("invalid buffer").id;
++    let buffer = buffer.as_ref().expect("invalid buffer");
++    let buffer_id = buffer.id;
+     let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
+ 
+     match pass.context.render_pass_set_vertex_buffer(
+         encoder,
+         slot,
+         buffer_id,
+-        offset,
++        if size == 0 { offset.max(buffer.data.size) } else { offset },
+         match size {
+-            0 => panic!("invalid size"),
+-            conv::WGPU_WHOLE_SIZE => None,
++            0 | conv::WGPU_WHOLE_SIZE => None,
+             _ => Some(NonZeroU64::new_unchecked(size)),
+         },
+     ) {
+@@ -4305,13 +4320,11 @@ pub unsafe extern "C" fn wgpuTextureCreateView(
+                     .unwrap_or(wgt::TextureAspect::All),
+                 base_mip_level: descriptor.baseMipLevel,
+                 mip_level_count: match descriptor.mipLevelCount {
+-                    0 => panic!("invalid mipLevelCount"),
+                     native::WGPU_MIP_LEVEL_COUNT_UNDEFINED => None,
+                     _ => Some(descriptor.mipLevelCount),
+                 },
+                 base_array_layer: descriptor.baseArrayLayer,
+                 array_layer_count: match descriptor.arrayLayerCount {
+-                    0 => panic!("invalid arrayLayerCount"),
+                     native::WGPU_ARRAY_LAYER_COUNT_UNDEFINED => None,
+                     _ => Some(descriptor.arrayLayerCount),
+                 },
+@@ -4460,9 +4473,9 @@ pub unsafe extern "C" fn wgpuQueueSubmitForIndex(
+     command_count: usize,
+     commands: *const native::WGPUCommandBuffer,
+ ) -> native::WGPUSubmissionIndex {
+-    let (queue_id, context) = {
++    let (queue_id, context, error_sink) = {
+         let queue = queue.as_ref().expect("invalid queue");
+-        (queue.queue.id, &queue.queue.context)
++        (queue.queue.id, &queue.queue.context, &queue.error_sink)
+     };
+ 
+     let command_buffers = make_slice(commands, command_count)
+@@ -4476,7 +4489,10 @@ pub unsafe extern "C" fn wgpuQueueSubmitForIndex(
+ 
+     match context.queue_submit(queue_id, &command_buffers) {
+         Ok(submission_index) => submission_index,
+-        Err(cause) => handle_error_fatal(cause.1, "wgpuQueueSubmitForIndex"),
++        Err((submission_index, cause)) => {
++            handle_error(error_sink, cause, None, "wgpuQueueSubmitForIndex");
++            submission_index
++        }
+     }
+ }
+ 
+@@ -4487,9 +4503,9 @@ pub unsafe extern "C" fn wgpuDevicePoll(
+     wait: bool,
+     submission_index: Option<&native::WGPUSubmissionIndex>,
+ ) -> bool {
+-    let (device_id, context) = {
++    let (device_id, context, error_sink) = {
+         let device = device.as_ref().expect("invalid device");
+-        (device.id, &device.context)
++        (device.id, &device.context, &device.error_sink)
+     };
+ 
+     let maintain = match wait {
+@@ -4507,7 +4523,8 @@ pub unsafe extern "C" fn wgpuDevicePoll(
+         Ok(wgt::PollStatus::QueueEmpty) => true,
+         Ok(_) => false,
+         Err(cause) => {
+-            handle_error_fatal(cause, "wgpuDevicePoll");
++            handle_error(error_sink, cause, None, "wgpuDevicePoll");
++            false
+         }
+     }
+ }
+diff --git a/src/utils.rs b/src/utils.rs
+index 8e487ed..f6b24c2 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -92,14 +92,6 @@ pub fn get_base_device_limits_from_adapter_limits(adapter_limits: &wgt::Limits)
+     }
+ }
+ 
+-pub fn texture_format_has_depth(format: wgt::TextureFormat) -> bool {
+-    format == wgt::TextureFormat::Depth16Unorm
+-        || format == wgt::TextureFormat::Depth24Plus
+-        || format == wgt::TextureFormat::Depth24PlusStencil8
+-        || format == wgt::TextureFormat::Depth32Float
+-        || format == wgt::TextureFormat::Depth32FloatStencil8
+-}
+-
+ /// Follow a chain of next pointers and automatically resolve them to the underlying structs.
+ ///
+ /// # Syntax:
