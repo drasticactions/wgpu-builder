@@ -44,12 +44,16 @@ def checkout(sha):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ref", required=True)
+    parser.add_argument("--revision", type=int, default=1)
     parser.add_argument("--resolve-only", action="store_true")
     parser.add_argument("--github-output", action="store_true")
     args = parser.parse_args()
 
     version, sha = resolve(args.ref)
-    result = {"version": version, "sha": sha, "tag": version}
+    if args.revision < 1:
+        sys.exit("--revision must be 1 or more")
+    tag = version if args.revision == 1 else f"{version}-{args.revision}"
+    result = {"version": version, "sha": sha, "tag": tag}
     print(json.dumps(result))
     if args.github_output:
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:

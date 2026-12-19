@@ -7,6 +7,10 @@ on:
         description: "wgpu-native version: a release tag (v29.0.1.1) or a full commit SHA"
         required: true
         default: "v29.0.1.1"
+      revision:
+        description: "Build revision of that version: 1 publishes the version's own tag, 2 and up publish <version>-<revision>"
+        required: true
+        default: "1"
 
 permissions:
   contents: read
@@ -26,7 +30,8 @@ jobs:
         id: version
         env:
           REF: ${{ inputs.wgpu }}
-        run: python3 scripts/fetch-wgpu.py --ref "$REF" --resolve-only --github-output
+          REVISION: ${{ inputs.revision }}
+        run: python3 scripts/fetch-wgpu.py --ref "$REF" --revision "$REVISION" --resolve-only --github-output
 
       - name: Check that the release does not exist
         env:
