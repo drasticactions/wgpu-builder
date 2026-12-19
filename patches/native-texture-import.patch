@@ -36,7 +36,7 @@ diff --git a/Cargo.toml b/Cargo.toml
 diff --git a/ffi/wgpu.h b/ffi/wgpu.h
 --- a/ffi/wgpu.h
 +++ b/ffi/wgpu.h
-@@ -1522,6 +1522,10 @@
+@@ -1522,6 +1522,11 @@
       */
      void *wgpuTextureGetNativeMetalTexture(WGPUTexture texture);
      WGPUBuffer wgpuDeviceImportDmaBufBuffer(WGPUDevice device, int fd, uint64_t size, WGPUBufferUsage usage);
@@ -44,13 +44,14 @@ diff --git a/ffi/wgpu.h b/ffi/wgpu.h
 +    WGPUTexture wgpuDeviceImportD3D12SharedTexture(WGPUDevice device, void *handle, WGPUTextureDescriptor const *descriptor);
 +    void *wgpuDeviceOpenD3D12SharedFence(WGPUDevice device, void *handle);
 +    WGPUBool wgpuQueueSignalD3D12Fence(WGPUQueue queue, void *fence, uint64_t value);
++    void *wgpuDeviceGetMetalSharedEvent(WGPUDevice device);
  
      void wgpuRenderPassEncoderMultiDrawIndirect(WGPURenderPassEncoder encoder, WGPUBuffer buffer, uint64_t offset, uint32_t count);
      void wgpuRenderPassEncoderMultiDrawIndexedIndirect(WGPURenderPassEncoder encoder, WGPUBuffer buffer, uint64_t offset, uint32_t count);
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -4983,3 +4983,224 @@
+@@ -4983,3 +4983,247 @@
          std::ptr::null()
      }
  }
@@ -273,5 +274,28 @@ diff --git a/src/lib.rs b/src/lib.rs
 +    {
 +        let _ = (queue, fence, value);
 +        0
++    }
++}
++
++/// The `MTLSharedEvent` that the device's queue sets to each submission's index once that submission's work is done,
++/// retained for the caller to release; null when the device is not a Metal one or has no shared event.
++#[no_mangle]
++pub unsafe extern "C" fn wgpuDeviceGetMetalSharedEvent(device: native::WGPUDevice) -> *mut c_void {
++    #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
++    {
++        use objc2::{rc::Retained, Message};
++
++        let device = device.as_ref().expect("invalid device");
++        let Some(fence) = device.context.device_fence_as_hal::<hal::api::Metal>(device.id) else {
++            return std::ptr::null_mut();
++        };
++        fence
++            .raw_shared_event()
++            .map_or(std::ptr::null_mut(), |event| Retained::into_raw(event.retain()) as *mut c_void)
++    }
++    #[cfg(not(all(any(target_os = "ios", target_os = "macos"), feature = "metal")))]
++    {
++        let _ = device;
++        std::ptr::null_mut()
 +    }
 +}
