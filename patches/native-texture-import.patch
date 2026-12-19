@@ -1,0 +1,277 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1176,6 +1176,8 @@
+  "bitflags",
+  "log",
+  "naga",
++ "objc2",
++ "objc2-metal",
+  "parking_lot",
+  "paste",
+  "raw-window-handle",
+@@ -1185,6 +1187,7 @@
+  "wgpu-core",
+  "wgpu-hal",
+  "wgpu-types",
++ "windows",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -111,6 +111,11 @@
+ 
+ [target.'cfg(windows)'.dependencies]
+ hal = { workspace = true, features = ["dx12", "renderdoc"] }
++windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
++
++[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
++objc2 = "0.6"
++objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLResource", "MTLTexture"] }
+ 
+ [dependencies.wgt]
+ workspace = true
+diff --git a/ffi/wgpu.h b/ffi/wgpu.h
+--- a/ffi/wgpu.h
++++ b/ffi/wgpu.h
+@@ -1522,6 +1522,10 @@
+      */
+     void *wgpuTextureGetNativeMetalTexture(WGPUTexture texture);
+     WGPUBuffer wgpuDeviceImportDmaBufBuffer(WGPUDevice device, int fd, uint64_t size, WGPUBufferUsage usage);
++    WGPUTexture wgpuDeviceImportMetalTexture(WGPUDevice device, void *metalTexture, WGPUTextureDescriptor const *descriptor);
++    WGPUTexture wgpuDeviceImportD3D12SharedTexture(WGPUDevice device, void *handle, WGPUTextureDescriptor const *descriptor);
++    void *wgpuDeviceOpenD3D12SharedFence(WGPUDevice device, void *handle);
++    WGPUBool wgpuQueueSignalD3D12Fence(WGPUQueue queue, void *fence, uint64_t value);
+ 
+     void wgpuRenderPassEncoderMultiDrawIndirect(WGPURenderPassEncoder encoder, WGPUBuffer buffer, uint64_t offset, uint32_t count);
+     void wgpuRenderPassEncoderMultiDrawIndexedIndirect(WGPURenderPassEncoder encoder, WGPUBuffer buffer, uint64_t offset, uint32_t count);
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4983,3 +4983,224 @@
+         std::ptr::null()
+     }
+ }
++
++/// The `wgt` descriptor of a texture that wraps an imported one: 2D, one layer, mip level and sample.
++#[allow(dead_code)]
++unsafe fn imported_texture_descriptor(
++    descriptor: &native::WGPUTextureDescriptor,
++) -> Option<wgc::resource::TextureDescriptor<'_>> {
++    let dimension = conv::map_texture_dimension(descriptor.dimension).unwrap_or(wgt::TextureDimension::D2);
++    let size = conv::map_extent3d(&descriptor.size);
++    if dimension != wgt::TextureDimension::D2
++        || size.depth_or_array_layers != 1
++        || descriptor.mipLevelCount != 1
++        || descriptor.sampleCount != 1
++    {
++        return None;
++    }
++    Some(wgt::TextureDescriptor {
++        label: string_view_into_label(descriptor.label),
++        size,
++        mip_level_count: 1,
++        sample_count: 1,
++        dimension,
++        format: conv::map_texture_format(descriptor.format)?,
++        usage: from_u64_bits(descriptor.usage)?,
++        view_formats: make_slice(descriptor.viewFormats, descriptor.viewFormatCount)
++            .iter()
++            .filter_map(|v| conv::map_texture_format(*v))
++            .collect(),
++    })
++}
++
++/// A texture handle for an imported texture of the device.
++#[allow(dead_code)]
++unsafe fn imported_texture(
++    device: &WGPUDeviceImpl,
++    hal_texture: Box<dyn hal::DynTexture>,
++    desc: &wgc::resource::TextureDescriptor<'_>,
++    descriptor: &native::WGPUTextureDescriptor,
++    what: &'static str,
++) -> native::WGPUTexture {
++    let (texture_id, error) =
++        device.context.create_texture_from_hal(hal_texture, device.id, desc, None);
++    if let Some(cause) = error {
++        handle_error(&device.error_sink, cause, desc.label.clone(), what);
++    }
++    Arc::into_raw(Arc::new(WGPUTextureImpl {
++        context: device.context.clone(),
++        id: texture_id,
++        error_sink: device.error_sink.clone(),
++        surface_id: None,
++        has_surface_presented: Arc::default(),
++        data: TextureData {
++            usage: descriptor.usage,
++            dimension: descriptor.dimension,
++            size: descriptor.size,
++            format: descriptor.format,
++            mip_level_count: 1,
++            sample_count: 1,
++        },
++    }))
++}
++
++/// Imports a 2D `MTLTexture` of the device's `MTLDevice` (such as one over an IOSurface), which the texture retains, as
++/// `descriptor` describes it. Null when the device is not a Metal one or the descriptor does not fit the texture.
++#[no_mangle]
++pub unsafe extern "C" fn wgpuDeviceImportMetalTexture(
++    device: native::WGPUDevice,
++    metal_texture: *mut c_void,
++    descriptor: Option<&native::WGPUTextureDescriptor>,
++) -> native::WGPUTexture {
++    #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
++    {
++        use objc2::{rc::Retained, runtime::ProtocolObject};
++        use objc2_metal::{MTLTexture, MTLTextureType};
++
++        let device = device.as_ref().expect("invalid device");
++        let descriptor = descriptor.expect("invalid descriptor");
++        let Some(desc) = imported_texture_descriptor(descriptor) else {
++            return std::ptr::null();
++        };
++        let Some(raw) = Retained::retain(metal_texture as *mut ProtocolObject<dyn MTLTexture>) else {
++            return std::ptr::null();
++        };
++        if raw.textureType() != MTLTextureType::Type2D
++            || raw.width() != desc.size.width as usize
++            || raw.height() != desc.size.height as usize
++        {
++            return std::ptr::null();
++        }
++        let hal_texture = hal::metal::Device::texture_from_raw(
++            raw,
++            desc.format,
++            MTLTextureType::Type2D,
++            1,
++            1,
++            hal::CopyExtent {
++                width: desc.size.width,
++                height: desc.size.height,
++                depth: 1,
++            },
++        );
++        imported_texture(device, Box::new(hal_texture), &desc, descriptor, "wgpuDeviceImportMetalTexture")
++    }
++    #[cfg(not(all(any(target_os = "ios", target_os = "macos"), feature = "metal")))]
++    {
++        let _ = (device, metal_texture, descriptor);
++        std::ptr::null()
++    }
++}
++
++/// Imports a 2D D3D12 texture from an NT handle that the caller keeps (such as one of a D3D11 texture made with
++/// `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`), as `descriptor` describes it. Null when the device is not a D3D12 one or the
++/// handle does not open.
++#[no_mangle]
++pub unsafe extern "C" fn wgpuDeviceImportD3D12SharedTexture(
++    device: native::WGPUDevice,
++    handle: *mut c_void,
++    descriptor: Option<&native::WGPUTextureDescriptor>,
++) -> native::WGPUTexture {
++    #[cfg(all(windows, feature = "dx12"))]
++    {
++        use windows::Win32::{Foundation::HANDLE, Graphics::Direct3D12};
++
++        let device = device.as_ref().expect("invalid device");
++        let descriptor = descriptor.expect("invalid descriptor");
++        let Some(desc) = imported_texture_descriptor(descriptor) else {
++            return std::ptr::null();
++        };
++        let resource = {
++            let Some(hal_device) = device.context.device_as_hal::<hal::api::Dx12>(device.id) else {
++                return std::ptr::null();
++            };
++            let mut resource: Option<Direct3D12::ID3D12Resource> = None;
++            if hal_device.raw_device().OpenSharedHandle(HANDLE(handle), &mut resource).is_err() {
++                return std::ptr::null();
++            }
++            let Some(resource) = resource else {
++                return std::ptr::null();
++            };
++            let raw = resource.GetDesc();
++            if raw.Dimension != Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
++                || raw.Width != desc.size.width as u64
++                || raw.Height != desc.size.height
++            {
++                return std::ptr::null();
++            }
++            resource
++        };
++        let hal_texture = hal::dx12::Device::texture_from_raw(
++            resource,
++            desc.format,
++            wgt::TextureDimension::D2,
++            desc.size,
++            1,
++            1,
++        );
++        imported_texture(device, Box::new(hal_texture), &desc, descriptor, "wgpuDeviceImportD3D12SharedTexture")
++    }
++    #[cfg(not(all(windows, feature = "dx12")))]
++    {
++        let _ = (device, handle, descriptor);
++        std::ptr::null()
++    }
++}
++
++/// Opens a shared fence from an NT handle that the caller keeps, as an `ID3D12Fence` that the caller releases; null when
++/// the device is not a D3D12 one or the handle does not open.
++#[no_mangle]
++pub unsafe extern "C" fn wgpuDeviceOpenD3D12SharedFence(
++    device: native::WGPUDevice,
++    handle: *mut c_void,
++) -> *mut c_void {
++    #[cfg(all(windows, feature = "dx12"))]
++    {
++        use windows::core::Interface;
++        use windows::Win32::{Foundation::HANDLE, Graphics::Direct3D12};
++
++        let device = device.as_ref().expect("invalid device");
++        let Some(hal_device) = device.context.device_as_hal::<hal::api::Dx12>(device.id) else {
++            return std::ptr::null_mut();
++        };
++        let mut fence: Option<Direct3D12::ID3D12Fence> = None;
++        if hal_device.raw_device().OpenSharedHandle(HANDLE(handle), &mut fence).is_err() {
++            return std::ptr::null_mut();
++        }
++        fence.map_or(std::ptr::null_mut(), |fence| fence.into_raw())
++    }
++    #[cfg(not(all(windows, feature = "dx12")))]
++    {
++        let _ = (device, handle);
++        std::ptr::null_mut()
++    }
++}
++
++/// Has the queue set an `ID3D12Fence` to `value` once the work submitted so far is done; false when the queue is not a
++/// D3D12 one.
++#[no_mangle]
++pub unsafe extern "C" fn wgpuQueueSignalD3D12Fence(
++    queue: native::WGPUQueue,
++    fence: *mut c_void,
++    value: u64,
++) -> native::WGPUBool {
++    #[cfg(all(windows, feature = "dx12"))]
++    {
++        use windows::core::Interface;
++        use windows::Win32::Graphics::Direct3D12;
++
++        let queue = queue.as_ref().expect("invalid queue");
++        let Some(fence) = Direct3D12::ID3D12Fence::from_raw_borrowed(&fence) else {
++            return 0;
++        };
++        let Some(hal_queue) = queue.queue.context.queue_as_hal::<hal::api::Dx12>(queue.queue.id) else {
++            return 0;
++        };
++        hal_queue.as_raw().Signal(fence, value).is_ok() as native::WGPUBool
++    }
++    #[cfg(not(all(windows, feature = "dx12")))]
++    {
++        let _ = (queue, fence, value);
++        0
++    }
++}
