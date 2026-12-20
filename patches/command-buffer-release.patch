@@ -1,0 +1,42 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index ba92673..55e7256 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -106,11 +106,11 @@ impl Drop for WGPUBufferImpl {
+ pub struct WGPUCommandBufferImpl {
+     context: Arc<Context>,
+     id: id::CommandBufferId,
+-    open: atomic::AtomicBool,
+ }
+ impl Drop for WGPUCommandBufferImpl {
+     fn drop(&mut self) {
+-        if self.open.load(atomic::Ordering::SeqCst) && !thread::panicking() {
++        // Submitted or not, the command buffer leaves the hub, which otherwise keeps its encoder.
++        if !thread::panicking() {
+             let context = &self.context;
+             context.command_buffer_drop(self.id);
+         }
+@@ -1501,7 +1501,6 @@ pub unsafe extern "C" fn wgpuCommandEncoderFinish(
+     Arc::into_raw(Arc::new(WGPUCommandBufferImpl {
+         context: context.clone(),
+         id: command_buffer_id,
+-        open: atomic::AtomicBool::new(false),
+     }))
+ }
+ 
+@@ -3081,7 +3080,6 @@ pub unsafe extern "C" fn wgpuQueueSubmit(
+         .iter()
+         .map(|command_buffer| {
+             let command_buffer = command_buffer.as_ref().expect("invalid command buffer");
+-            command_buffer.open.store(true, atomic::Ordering::SeqCst);
+             command_buffer.id
+         })
+         .collect::<SmallVec<[_; 4]>>();
+@@ -4469,7 +4467,6 @@ pub unsafe extern "C" fn wgpuQueueSubmitForIndex(
+         .iter()
+         .map(|command_buffer| {
+             let command_buffer = command_buffer.as_ref().expect("invalid command buffer");
+-            command_buffer.open.store(true, atomic::Ordering::SeqCst);
+             command_buffer.id
+         })
+         .collect::<SmallVec<[_; 4]>>();
