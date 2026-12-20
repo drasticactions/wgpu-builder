@@ -1,0 +1,119 @@
+diff --git a/src/command/render.rs b/src/command/render.rs
+index b62b5c2..10b389d 100644
+--- a/src/command/render.rs
++++ b/src/command/render.rs
+@@ -659,6 +659,10 @@ pub enum ColorAttachmentError {
+     },
+     #[error("Color attachment's usage contains {0:?}. This can only be used with StoreOp::{1:?}, but StoreOp::{2:?} was provided")]
+     InvalidUsageForStoreOp(TextureUsages, StoreOp, StoreOp),
++    #[error("Color attachment's usage contains {0:?}. This can only be used with LoadOp::Clear")]
++    InvalidUsageForLoadOp(TextureUsages),
++    #[error("A resolve target's usage must not contain {0:?}")]
++    InvalidResolveTargetUsage(TextureUsages),
+ }
+ 
+ impl WebGpuError for ColorAttachmentError {
+@@ -1649,6 +1653,14 @@ impl Global {
+                     let view = texture_views.get(*view_id).get()?;
+                     view.same_device(device)?;
+ 
++                    if view.desc.usage.contains(TextureUsages::TRANSIENT)
++                        && !matches!(load_op, LoadOp::Clear(_))
++                    {
++                        return Err(RenderPassErrorInner::ColorAttachment(
++                            ColorAttachmentError::InvalidUsageForLoadOp(TextureUsages::TRANSIENT),
++                        ));
++                    }
++
+                     if view.desc.usage.contains(TextureUsages::TRANSIENT)
+                         && *store_op != StoreOp::Discard
+                     {
+@@ -1664,6 +1676,11 @@ impl Global {
+                     let resolve_target = if let Some(resolve_target_id) = resolve_target {
+                         let rt_arc = texture_views.get(*resolve_target_id).get()?;
+                         rt_arc.same_device(device)?;
++                        if rt_arc.desc.usage.contains(TextureUsages::TRANSIENT) {
++                            return Err(RenderPassErrorInner::ColorAttachment(
++                                ColorAttachmentError::InvalidResolveTargetUsage(TextureUsages::TRANSIENT),
++                            ));
++                        }
+ 
+                         Some(rt_arc)
+                     } else {
+@@ -1697,6 +1714,22 @@ impl Global {
+                         )));
+                     }
+ 
++                    // Each aspect of a transient attachment is cleared and discarded.
++                    if view.desc.usage.contains(TextureUsages::TRANSIENT) {
++                        let depth = &depth_stencil_attachment.depth;
++                        let stencil = &depth_stencil_attachment.stencil;
++                        if format.has_depth_aspect()
++                            && !(matches!(depth.load_op, Some(LoadOp::Clear(_))) && depth.store_op == Some(StoreOp::Discard))
++                        {
++                            return Err(RenderPassErrorInner::InvalidDepthOps);
++                        }
++                        if format.has_stencil_aspect()
++                            && !(matches!(stencil.load_op, Some(LoadOp::Clear(_))) && stencil.store_op == Some(StoreOp::Discard))
++                        {
++                            return Err(RenderPassErrorInner::InvalidStencilOps);
++                        }
++                    }
++
+                     Some(ResolvedRenderPassDepthStencilAttachment {
+                         view,
+                         depth: if format.has_depth_aspect() {
+diff --git a/src/device/resource.rs b/src/device/resource.rs
+index 5351f24..e18d09d 100644
+--- a/src/device/resource.rs
++++ b/src/device/resource.rs
+@@ -1500,6 +1500,14 @@ impl Device {
+                     extra_usage,
+                 ));
+             }
++            // A transient attachment is one 2D layer and level, without other view formats.
++            if !desc.view_formats.is_empty()
++                || desc.dimension != wgt::TextureDimension::D2
++                || desc.mip_level_count != 1
++                || desc.size.depth_or_array_layers != 1
++            {
++                return Err(CreateTextureError::InvalidTransientShape);
++            }
+         }
+ 
+         let format_features = self
+@@ -1734,6 +1742,13 @@ impl Device {
+                 });
+             }
+         };
++        // A view of a transient attachment has all of its usages.
++        if texture.desc.usage.contains(wgt::TextureUsages::TRANSIENT) && resolved_usage != texture.desc.usage {
++            return Err(resource::CreateTextureViewError::InvalidTextureViewUsage {
++                view: resolved_usage,
++                texture: texture.desc.usage,
++            });
++        }
+ 
+         let format_features = self.describe_format_features(resolved_format)?;
+         let allowed_format_usages = format_features.allowed_usages;
+diff --git a/src/resource.rs b/src/resource.rs
+index 0ee2356..f9a6868 100644
+--- a/src/resource.rs
++++ b/src/resource.rs
+@@ -1671,6 +1671,8 @@ pub enum CreateTextureError {
+     InvalidUsage(wgt::TextureUsages),
+     #[error("Texture usage {0:?} is not compatible with texture usage {1:?}")]
+     IncompatibleUsage(wgt::TextureUsages, wgt::TextureUsages),
++    #[error("A transient attachment must be 2D with one layer, one mip level and no view formats")]
++    InvalidTransientShape,
+     #[error(transparent)]
+     InvalidDimension(#[from] TextureDimensionError),
+     #[error("Depth texture ({1:?}) can't be created as {0:?}")]
+@@ -1727,6 +1729,7 @@ impl WebGpuError for CreateTextureError {
+ 
+             Self::InvalidUsage(_)
+             | Self::IncompatibleUsage(_, _)
++            | Self::InvalidTransientShape
+             | Self::InvalidDepthDimension(_, _)
+             | Self::InvalidCompressedDimension(_, _)
+             | Self::InvalidMipLevelCount { .. }
