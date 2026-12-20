@@ -1,0 +1,205 @@
+--- a/src/device/resource.rs
++++ b/src/device/resource.rs
+@@ -1682,7 +1682,8 @@
+ 
+         let snatch_guard = texture.device.snatchable_lock.read();
+ 
+-        let texture_raw = texture.try_raw(&snatch_guard)?;
++        // WebGPU allows a view of a destroyed texture; using it fails at submit.
++        let texture_raw = texture.raw(&snatch_guard);
+ 
+         // resolve TextureViewDescriptor defaults
+         // https://gpuweb.github.io/gpuweb/#abstract-opdef-resolving-gputextureviewdescriptor-defaults
+@@ -1988,8 +1989,13 @@
+             range: resolved_range,
+         };
+ 
+-        let raw = unsafe { self.raw().create_texture_view(texture_raw, &hal_desc) }
+-            .map_err(|e| self.handle_hal_error(e))?;
++        let raw = match texture_raw {
++            Some(texture_raw) => Snatchable::new(
++                unsafe { self.raw().create_texture_view(texture_raw, &hal_desc) }
++                    .map_err(|e| self.handle_hal_error(e))?,
++            ),
++            None => Snatchable::empty(),
++        };
+ 
+         let selector = TextureSelector {
+             mips: desc.range.base_mip_level..mip_level_end,
+@@ -1997,7 +2003,7 @@
+         };
+ 
+         let view = TextureView {
+-            raw: Snatchable::new(raw),
++            raw,
+             parent: texture.clone(),
+             device: self.clone(),
+             desc: resource::HalTextureViewDescriptor {
+@@ -2016,7 +2022,7 @@
+ 
+         let view = Arc::new(view);
+ 
+-        {
++        if view.raw.get(&snatch_guard).is_some() {
+             let mut views = texture.views.lock();
+             views.push(Arc::downgrade(&view));
+         }
+@@ -2819,7 +2825,7 @@
+         late_buffer_binding_sizes: &mut FastHashMap<u32, wgt::BufferSize>,
+         used: &mut BindGroupStates,
+         snatch_guard: &'a SnatchGuard<'a>,
+-    ) -> Result<hal::BufferBinding<'a, dyn hal::DynBuffer>, CreateBindGroupError> {
++    ) -> Result<Option<hal::BufferBinding<'a, dyn hal::DynBuffer>>, CreateBindGroupError> {
+         use crate::binding_model::CreateBindGroupError as Error;
+ 
+         let (binding_ty, dynamic, min_size) = match decl.ty {
+@@ -2880,7 +2886,14 @@
+             // Requested zero size
+             Some(None) => return Err(CreateBindGroupError::BindingZeroSize(buffer.error_ident())),
+         };
+-        let (bb, bind_size) = buffer.binding(bb.offset, req_size, snatch_guard)?;
++        let offset = bb.offset;
++        let bind_size = buffer.resolve_binding_size(offset, req_size)?;
++
++        // A destroyed buffer gives a bind group without a raw one, which fails at submit as WebGPU requires.
++        let bb = buffer
++            .try_raw(snatch_guard)
++            .ok()
++            .map(|raw| hal::BufferBinding::new_unchecked(raw, offset, req_size));
+ 
+         if matches!(binding_ty, wgt::BufferBindingType::Storage { .. })
+             && bind_size % u64::from(wgt::STORAGE_BINDING_SIZE_ALIGNMENT) != 0
+@@ -2891,7 +2904,7 @@
+             });
+         }
+ 
+-        let bind_end = bb.offset + bind_size;
++        let bind_end = offset + bind_size;
+ 
+         if bind_size > range_limit {
+             return Err(Error::BufferRangeTooLarge {
+@@ -2906,7 +2919,7 @@
+             dynamic_binding_info.push(binding_model::BindGroupDynamicBindingData {
+                 binding_idx: binding,
+                 buffer_size: buffer.size,
+-                binding_range: bb.offset..bind_end,
++                binding_range: offset..bind_end,
+                 maximum_dynamic_offset: buffer.size - bind_end,
+                 binding_type: binding_ty,
+             });
+@@ -2929,7 +2942,7 @@
+ 
+         // This was checked against the device's alignment requirements above,
+         // which should always be a multiple of `COPY_BUFFER_ALIGNMENT`.
+-        assert_eq!(bb.offset % wgt::COPY_BUFFER_ALIGNMENT, 0);
++        assert_eq!(offset % wgt::COPY_BUFFER_ALIGNMENT, 0);
+ 
+         // `wgpu_hal` only restricts shader access to bound buffer regions with
+         // a certain resolution. For the sake of lazy initialization, round up
+@@ -2941,7 +2954,7 @@
+ 
+         used_buffer_ranges.extend(buffer.initialization_status.read().create_action(
+             buffer,
+-            bb.offset..bb.offset + visible_size,
++            offset..offset + visible_size,
+             MemoryInitKind::NeedsInitializedMemory,
+         ));
+ 
+@@ -3005,7 +3018,7 @@
+         used: &mut BindGroupStates,
+         used_texture_ranges: &mut Vec<TextureInitTrackerAction>,
+         snatch_guard: &'a SnatchGuard<'a>,
+-    ) -> Result<hal::TextureBinding<'a, dyn hal::DynTextureView>, CreateBindGroupError> {
++    ) -> Result<Option<hal::TextureBinding<'a, dyn hal::DynTextureView>>, CreateBindGroupError> {
+         view.same_device(self)?;
+ 
+         let internal_use = self.texture_use_parameters(
+@@ -3031,10 +3044,11 @@
+             kind: MemoryInitKind::NeedsInitializedMemory,
+         });
+ 
+-        Ok(hal::TextureBinding {
+-            view: view.try_raw(snatch_guard)?,
++        // A view of a destroyed texture gives a bind group without a raw one, which fails at submit.
++        Ok(view.try_raw(snatch_guard).ok().map(|raw| hal::TextureBinding {
++            view: raw,
+             usage: internal_use,
+-        })
++        }))
+     }
+ 
+     fn create_tlas_binding<'a>(
+@@ -3225,6 +3239,7 @@
+         let mut hal_textures = Vec::new();
+         let mut hal_tlas_s = Vec::new();
+         let mut hal_external_textures = Vec::new();
++        let mut destroyed = false;
+         let snatch_guard = self.snatchable_lock.read();
+         for entry in desc.entries.iter() {
+             let binding = entry.binding;
+@@ -3247,7 +3262,8 @@
+                     )?;
+ 
+                     let res_index = hal_buffers.len();
+-                    hal_buffers.push(bb);
++                    destroyed |= bb.is_none();
++                    hal_buffers.extend(bb);
+                     (res_index, 1)
+                 }
+                 Br::BufferArray(ref bindings_array) => {
+@@ -3266,7 +3282,8 @@
+                             &mut used,
+                             &snatch_guard,
+                         )?;
+-                        hal_buffers.push(bb);
++                        destroyed |= bb.is_none();
++                        hal_buffers.extend(bb);
+                     }
+                     (res_index, num_bindings)
+                 }
+@@ -3314,7 +3331,8 @@
+                             &snatch_guard,
+                         )?;
+                         let res_index = hal_textures.len();
+-                        hal_textures.push(tb);
++                        destroyed |= tb.is_none();
++                        hal_textures.extend(tb);
+                         (res_index, 1)
+                     }
+                 },
+@@ -3333,7 +3351,8 @@
+                             &snatch_guard,
+                         )?;
+ 
+-                        hal_textures.push(tb);
++                        destroyed |= tb.is_none();
++                        hal_textures.extend(tb);
+                     }
+ 
+                     (res_index, num_bindings)
+@@ -3404,8 +3423,14 @@
+             acceleration_structures: &hal_tlas_s,
+             external_textures: &hal_external_textures,
+         };
+-        let raw = unsafe { self.raw().create_bind_group(&hal_desc) }
+-            .map_err(|e| self.handle_hal_error(e))?;
++        let raw = if destroyed {
++            Snatchable::empty()
++        } else {
++            Snatchable::new(
++                unsafe { self.raw().create_bind_group(&hal_desc) }
++                    .map_err(|e| self.handle_hal_error(e))?,
++            )
++        };
+ 
+         // collect in the order of BGL iteration
+         let late_buffer_binding_infos = layout
+@@ -3421,7 +3446,7 @@
+             .collect();
+ 
+         let bind_group = BindGroup {
+-            raw: Snatchable::new(raw),
++            raw,
+             device: self.clone(),
+             layout,
+             label: desc.label.to_string(),
