@@ -1,0 +1,88 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -618,7 +618,28 @@
+ 
+ fn handle_error(
+     sink_mutex: &Mutex<ErrorSinkRaw>,
++    source: impl wgt::error::WebGpuError + Send + Sync + 'static,
++    label: Label<'_>,
++    fn_ident: &'static str,
++) {
++    // The error's own type comes first, as transparent variants hide a DeviceError from the source chain.
++    let typ = source.webgpu_error_type();
++    handle_error_of_type(sink_mutex, source, Some(typ), label, fn_ident);
++}
++
++fn handle_untyped_error(
++    sink_mutex: &Mutex<ErrorSinkRaw>,
++    source: impl error::Error + Send + Sync + 'static,
++    label: Label<'_>,
++    fn_ident: &'static str,
++) {
++    handle_error_of_type(sink_mutex, source, None, label, fn_ident);
++}
++
++fn handle_error_of_type(
++    sink_mutex: &Mutex<ErrorSinkRaw>,
+     source: impl error::Error + Send + Sync + 'static,
++    typ: Option<wgt::error::ErrorType>,
+     label: Label<'_>,
+     fn_ident: &'static str,
+ ) {
+@@ -628,6 +649,19 @@
+         label: label.unwrap_or_default().to_string(),
+     };
+     let mut sink = sink_mutex.lock();
++    match typ {
++        Some(wgt::error::ErrorType::DeviceLost) => {
++            return sink.handle_error(crate::Error::DeviceLost {
++                source: Box::new(error),
++            });
++        }
++        Some(wgt::error::ErrorType::OutOfMemory) => {
++            return sink.handle_error(crate::Error::OutOfMemory {
++                source: Box::new(error),
++            });
++        }
++        _ => (),
++    }
+     let mut source_opt: Option<&(dyn error::Error + 'static)> = Some(&error);
+     while let Some(source) = source_opt {
+         match source.downcast_ref::<wgc::device::DeviceError>() {
+@@ -1054,7 +1088,7 @@
+         _ => {
+             let cause = InvalidArgument("the map mode must be exactly READ or WRITE");
+             let message = cause.to_string();
+-            handle_error(error_sink, cause, None, "wgpuBufferMapAsync");
++            handle_untyped_error(error_sink, cause, None, "wgpuBufferMapAsync");
+             callback(
+                 native::WGPUMapAsyncStatus_Error,
+                 str_into_string_view(&message),
+@@ -1096,7 +1130,7 @@
+         Some(size as wgt::BufferAddress),
+         operation,
+     ) {
+-        handle_error(error_sink, cause, None, "wgpuBufferMapAsync");
++        handle_untyped_error(error_sink, cause, None, "wgpuBufferMapAsync");
+     };
+ 
+     // TODO: Properly handle futures.
+@@ -2494,7 +2528,7 @@
+     ) {
+         Ok(source) => source,
+         Err(cause) => {
+-            handle_error(error_sink, cause, desc_label, fn_ident);
++            handle_untyped_error(error_sink, cause, desc_label, fn_ident);
+ 
+             return Arc::into_raw(Arc::new(WGPUShaderModuleImpl {
+                 context: context.clone(),
+@@ -4542,7 +4576,7 @@
+         Ok(wgt::PollStatus::QueueEmpty) => true,
+         Ok(_) => false,
+         Err(cause) => {
+-            handle_error(error_sink, cause, None, "wgpuDevicePoll");
++            handle_untyped_error(error_sink, cause, None, "wgpuDevicePoll");
+             false
+         }
+     }

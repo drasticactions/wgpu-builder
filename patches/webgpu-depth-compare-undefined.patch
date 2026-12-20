@@ -1,0 +1,19 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2314,12 +2314,9 @@
+                     native::WGPUOptionalBool_False => Some(false),
+                     _ => None,
+                 },
+-                // TODO: Is validation correct if we return always for undefined depth compare?
+-                depth_compare: Some(
+-                    conv::map_compare_function(desc.depthCompare)
+-                        .expect("invalid depth compare function for depth stencil state")
+-                        .unwrap_or(wgt::CompareFunction::Always),
+-                ),
++                // An undefined depth compare stays unset, so that validation can require it.
++                depth_compare: conv::map_compare_function(desc.depthCompare)
++                    .expect("invalid depth compare function for depth stencil state"),
+                 stencil: wgt::StencilState {
+                     front: conv::map_stencil_face_state(desc.stencilFront, "front"),
+                     back: conv::map_stencil_face_state(desc.stencilBack, "back"),

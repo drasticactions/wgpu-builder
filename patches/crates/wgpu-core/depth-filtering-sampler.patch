@@ -1,0 +1,21 @@
+diff --git a/src/validation.rs b/src/validation.rs
+index d5169b1..c0640f4 100644
+--- a/src/validation.rs
++++ b/src/validation.rs
+@@ -250,6 +250,8 @@ pub enum FilteringError {
+     Integer,
+     #[error("Non-filterable float textures can't be sampled with a filtering sampler")]
+     Float,
++    #[error("Depth textures can't be sampled with a filtering sampler")]
++    Depth,
+ }
+ 
+ impl WebGpuError for FilteringError {
+@@ -1295,6 +1297,7 @@ impl Interface {
+                     }
+                     (true, wgt::TextureSampleType::Sint) => Some(FilteringError::Integer),
+                     (true, wgt::TextureSampleType::Uint) => Some(FilteringError::Integer),
++                    (true, wgt::TextureSampleType::Depth) => Some(FilteringError::Depth),
+                     _ => None,
+                 };
+ 

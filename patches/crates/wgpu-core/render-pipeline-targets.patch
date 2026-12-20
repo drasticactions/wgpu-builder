@@ -1,0 +1,171 @@
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+index 4e63a19..080fe41 100644
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -619,6 +619,10 @@ pub enum ColorStateError {
+     },
+     #[error("Invalid write mask {0:?}")]
+     InvalidWriteMask(wgt::ColorWrites),
++    #[error("The target writes color, but the fragment shader has no output for it")]
++    MissingOutput,
++    #[error("The blend uses the source alpha, but the fragment shader output has no alpha")]
++    OutputWithoutAlpha,
+     #[error("Using the blend factor {factor:?} for render target {target} is not possible. Only the first render target may be used when dual-source blending.")]
+     BlendFactorOnUnsupportedTarget {
+         factor: wgt::BlendFactor,
+@@ -731,6 +735,8 @@ pub enum CreateRenderPipelineError {
+         "but no render target for the pipeline was specified."
+     ))]
+     NoTargetSpecified,
++    #[error("Alpha to coverage needs {0}")]
++    AlphaToCoverage(&'static str),
+     #[error(transparent)]
+     InvalidResource(#[from] InvalidResourceError),
+ }
+@@ -763,6 +769,7 @@ impl WebGpuError for CreateRenderPipelineError {
+             | Self::UnalignedShader { .. }
+             | Self::DualSourceBlendingWithMultipleColorTargets { .. }
+             | Self::NoTargetSpecified
++            | Self::AlphaToCoverage(_)
+             | Self::PipelineConstants { .. }
+             | Self::VertexAttributeStrideTooLarge { .. } => ErrorType::Validation,
+         }
+diff --git a/src/validation.rs b/src/validation.rs
+index ff467be..bb7d67c 100644
+--- a/src/validation.rs
++++ b/src/validation.rs
+@@ -403,6 +403,8 @@ pub enum StageError {
+     InvalidDualSourceBlending,
+     #[error("Fragment shader writes depth, but pipeline does not have a depth attachment")]
+     MissingFragDepthAttachment,
++    #[error("Fragment shader writes the sample mask, but the pipeline enables alpha to coverage")]
++    SampleMaskWithAlphaToCoverage,
+ }
+ 
+ impl WebGpuError for StageError {
+@@ -437,7 +439,8 @@ impl WebGpuError for StageError {
+             | Self::MissingPrimitiveIndex
+             | Self::DrawIdError
+             | Self::InvalidDualSourceBlending
+-            | Self::MissingFragDepthAttachment => ErrorType::Validation,
++            | Self::MissingFragDepthAttachment
++            | Self::SampleMaskWithAlphaToCoverage => ErrorType::Validation,
+         }
+     }
+ }
+@@ -734,6 +737,15 @@ impl Resource {
+ }
+ 
+ impl NumericType {
++    /// The number of components of a scalar or vector.
++    pub fn components(&self) -> u32 {
++        match self.dim {
++            NumericDimension::Scalar => 1,
++            NumericDimension::Vector(size) => size as u32,
++            NumericDimension::Matrix(..) => 0,
++        }
++    }
++
+     fn from_vertex_format(format: wgt::VertexFormat) -> Self {
+         use naga::{Scalar, VectorSize as Vs};
+         use wgt::VertexFormat as Vf;
+@@ -1504,6 +1516,7 @@ impl Interface {
+             ShaderStageForValidation::Fragment {
+                 dual_source_blending,
+                 has_depth_attachment,
++                alpha_to_coverage,
+             } => {
+                 let mut max_fragment_shader_input_variables =
+                     self.limits.max_inter_stage_shader_variables;
+@@ -1588,6 +1601,14 @@ impl Interface {
+                 {
+                     return Err(StageError::MissingFragDepthAttachment);
+                 }
++
++                if alpha_to_coverage
++                    && entry_point
++                        .outputs
++                        .contains(&Varying::BuiltIn(naga::BuiltIn::SampleMask))
++                {
++                    return Err(StageError::SampleMaskWithAlphaToCoverage);
++                }
+             }
+             ShaderStageForValidation::Mesh => {
+                 for output in &entry_point.outputs {
+@@ -1720,6 +1741,7 @@ pub enum ShaderStageForValidation {
+     Fragment {
+         dual_source_blending: bool,
+         has_depth_attachment: bool,
++        alpha_to_coverage: bool,
+     },
+     Compute,
+     Task,
+diff --git a/src/device/resource.rs b/src/device/resource.rs
+index 7664d91..5351f24 100644
+--- a/src/device/resource.rs
++++ b/src/device/resource.rs
+@@ -4342,6 +4342,25 @@ impl Device {
+             sc
+         };
+ 
++        if desc.multisample.alpha_to_coverage_enabled {
++            use pipeline::CreateRenderPipelineError::AlphaToCoverage;
++            if samples == 1 {
++                return Err(AlphaToCoverage("a sample count above 1"));
++            }
++            if desc.fragment.is_none() {
++                return Err(AlphaToCoverage("a fragment stage"));
++            }
++            let Some(Some(first)) = color_targets.first() else {
++                return Err(AlphaToCoverage("a first color target"));
++            };
++            let blendable = self
++                .describe_format_features(first.format)
++                .is_ok_and(|f| f.flags.contains(wgt::TextureFormatFeatureFlags::BLENDABLE));
++            if !blendable || first.format.components() != 4 {
++                return Err(AlphaToCoverage("a first color target that is blendable and has alpha"));
++            }
++        }
++
+         let mut vertex_stage = None;
+         let mut task_stage = None;
+         let mut mesh_stage = None;
+@@ -4486,6 +4505,7 @@ impl Device {
+                 let stage = validation::ShaderStageForValidation::Fragment {
+                     dual_source_blending,
+                     has_depth_attachment,
++                    alpha_to_coverage: desc.multisample.alpha_to_coverage_enabled,
+                 };
+                 let stage_bit = stage.to_wgt_bit();
+ 
+@@ -4534,6 +4554,30 @@ impl Device {
+         };
+ 
+         if validated_stages.contains(wgt::ShaderStages::FRAGMENT) {
++            for (i, state) in color_targets.iter().enumerate() {
++                let Some(state) = state else { continue };
++                let output = io.varyings.get(&(i as u32));
++                let error = match output {
++                    None if !state.write_mask.is_empty() => Some(ColorStateError::MissingOutput),
++                    Some(output) if output.ty.components() < 4 && state.blend.is_some_and(|b| {
++                        use wgt::BlendFactor as Bf;
++                        [b.color.src_factor, b.color.dst_factor].iter().any(|f| {
++                            matches!(
++                                f,
++                                Bf::SrcAlpha
++                                    | Bf::OneMinusSrcAlpha
++                                    | Bf::SrcAlphaSaturated
++                                    | Bf::Src1Alpha
++                                    | Bf::OneMinusSrc1Alpha
++                            )
++                        })
++                    }) => Some(ColorStateError::OutputWithoutAlpha),
++                    _ => None,
++                };
++                if let Some(error) = error {
++                    return Err(pipeline::CreateRenderPipelineError::ColorState(i as u8, error));
++                }
++            }
+             for (i, output) in io.varyings.iter() {
+                 match color_targets.get(*i as usize) {
+                     Some(Some(state)) => {

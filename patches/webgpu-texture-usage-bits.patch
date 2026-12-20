@@ -1,0 +1,75 @@
+diff --git a/src/conv.rs b/src/conv.rs
+--- a/src/conv.rs
++++ b/src/conv.rs
+@@ -1819,6 +1819,15 @@
+ }
+ 
+ #[inline]
++/// Texture usage bits as given, but for TRANSIENT_ATTACHMENT, which has another bit in wgpu.
++pub fn map_texture_usage(value: u64) -> wgt::TextureUsages {
++    let transient = value & native::WGPUTextureUsage_TransientAttachment != 0;
++    let mut usage: wgt::TextureUsages =
++        retain_u64_bits(value & !native::WGPUTextureUsage_TransientAttachment);
++    usage.set(wgt::TextureUsages::TRANSIENT, transient);
++    usage
++}
++
+ pub fn map_texture_usage_flags(flags: native::WGPUTextureUsage) -> wgt::TextureUsages {
+     let mut temp = wgt::TextureUsages::empty();
+     if (flags & native::WGPUTextureUsage_CopySrc) != 0 {
+@@ -1830,9 +1839,15 @@
+     if (flags & native::WGPUTextureUsage_TextureBinding) != 0 {
+         temp.insert(wgt::TextureUsages::TEXTURE_BINDING);
+     }
++    if (flags & native::WGPUTextureUsage_StorageBinding) != 0 {
++        temp.insert(wgt::TextureUsages::STORAGE_BINDING);
++    }
+     if (flags & native::WGPUTextureUsage_RenderAttachment) != 0 {
+         temp.insert(wgt::TextureUsages::RENDER_ATTACHMENT);
+     }
++    if (flags & native::WGPUTextureUsage_TransientAttachment) != 0 {
++        temp.insert(wgt::TextureUsages::TRANSIENT);
++    }
+     temp
+ }
+ 
+@@ -1843,11 +1858,17 @@
+         flag |= native::WGPUTextureUsage_CopySrc;
+     }
+     if flags.contains(wgt::TextureUsages::COPY_DST) {
+-        flag |= native::WGPUTextureUsage_CopySrc;
++        flag |= native::WGPUTextureUsage_CopyDst;
+     }
+     if flags.contains(wgt::TextureUsages::TEXTURE_BINDING) {
+         flag |= native::WGPUTextureUsage_TextureBinding;
+     }
++    if flags.contains(wgt::TextureUsages::STORAGE_BINDING) {
++        flag |= native::WGPUTextureUsage_StorageBinding;
++    }
++    if flags.contains(wgt::TextureUsages::TRANSIENT) {
++        flag |= native::WGPUTextureUsage_TransientAttachment;
++    }
+     if flags.contains(wgt::TextureUsages::RENDER_ATTACHMENT) {
+         flag |= native::WGPUTextureUsage_RenderAttachment;
+     }
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2567,7 +2567,7 @@
+             .unwrap_or(wgt::TextureDimension::D2),
+         format: conv::map_texture_format(descriptor.format)
+             .expect("invalid texture format for texture descriptor"),
+-        usage: conv::retain_u64_bits(descriptor.usage),
++        usage: conv::map_texture_usage(descriptor.usage),
+         view_formats: make_slice(descriptor.viewFormats, descriptor.viewFormatCount)
+             .iter()
+             .map(|v| {
+@@ -4322,7 +4322,7 @@
+ 
+     let desc = match descriptor {
+         Some(descriptor) => wgc::resource::TextureViewDescriptor {
+-            usage: Some(conv::map_texture_usage_flags(descriptor.usage)),
++            usage: Some(conv::map_texture_usage(descriptor.usage)),
+             label: string_view_into_label(descriptor.label),
+             format: conv::map_texture_format(descriptor.format),
+             dimension: conv::map_texture_view_dimension(descriptor.dimension),

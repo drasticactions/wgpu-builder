@@ -1,0 +1,99 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2695,6 +2695,55 @@
+     }
+ }
+ 
++/// The WGSL language extensions that naga implements, as webgpu.h names them.
++fn wgsl_language_features() -> Vec<native::WGPUWGSLLanguageFeatureName> {
++    use wgc::naga::front::wgsl::ImplementedLanguageExtension as Ext;
++    Ext::all()
++        .iter()
++        .map(|extension| match extension {
++            Ext::ReadOnlyAndReadWriteStorageTextures => {
++                native::WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures
++            }
++            Ext::Packed4x8IntegerDotProduct => {
++                native::WGPUWGSLLanguageFeatureName_Packed4x8IntegerDotProduct
++            }
++            Ext::PointerCompositeAccess => native::WGPUWGSLLanguageFeatureName_PointerCompositeAccess,
++        })
++        .collect()
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wgpuInstanceGetWGSLLanguageFeatures(
++    _instance: native::WGPUInstance,
++    features: Option<&mut native::WGPUSupportedWGSLLanguageFeatures>,
++) {
++    let features = features.expect("invalid return pointer \"features\"");
++    let mut names = wgsl_language_features().into_boxed_slice();
++    features.featureCount = names.len();
++    features.features = names.as_mut_ptr();
++    mem::forget(names);
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wgpuInstanceHasWGSLLanguageFeature(
++    _instance: native::WGPUInstance,
++    feature: native::WGPUWGSLLanguageFeatureName,
++) -> native::WGPUBool {
++    wgsl_language_features().contains(&feature) as native::WGPUBool
++}
++
++#[no_mangle]
++pub unsafe extern "C" fn wgpuSupportedWGSLLanguageFeaturesFreeMembers(
++    features: native::WGPUSupportedWGSLLanguageFeatures,
++) {
++    if !features.features.is_null() && features.featureCount > 0 {
++        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
++            features.features as *mut native::WGPUWGSLLanguageFeatureName,
++            features.featureCount,
++        )))
++    }
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn wgpuDeviceGetPooledCommandEncoderCount(device: native::WGPUDevice) -> u32 {
+     let (device_id, context) = {
+diff --git a/src/unimplemented.rs b/src/unimplemented.rs
+--- a/src/unimplemented.rs
++++ b/src/unimplemented.rs
+@@ -100,22 +100,6 @@
+ }
+ 
+ #[no_mangle]
+-pub extern "C" fn wgpuInstanceGetWGSLLanguageFeatures(
+-    _instance: native::WGPUInstance,
+-    _features: *mut native::WGPUSupportedWGSLLanguageFeatures,
+-) -> native::WGPUStatus {
+-    unimplemented!();
+-}
+-
+-#[no_mangle]
+-pub extern "C" fn wgpuInstanceHasWGSLLanguageFeature(
+-    _instance: native::WGPUInstance,
+-    _feature: native::WGPUWGSLLanguageFeatureName,
+-) -> bool {
+-    unimplemented!();
+-}
+-
+-#[no_mangle]
+ pub extern "C" fn wgpuPipelineLayoutSetLabel(
+     _pipeline_layout: native::WGPUPipelineLayout,
+     _label: native::WGPUStringView,
+@@ -191,13 +175,6 @@
+ ) {
+     unimplemented!();
+ }
+-
+-#[no_mangle]
+-pub extern "C" fn wgpuSupportedWGSLLanguageFeaturesFreeMembers(
+-    _supported_wgsl_language_features: native::WGPUSupportedWGSLLanguageFeatures,
+-) {
+-    unimplemented!();
+-}
+ 
+ #[no_mangle]
+ pub extern "C" fn wgpuSurfaceSetLabel(

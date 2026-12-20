@@ -1,0 +1,78 @@
+diff --git a/src/validation.rs b/src/validation.rs
+index bb7d67c..d5169b1 100644
+--- a/src/validation.rs
++++ b/src/validation.rs
+@@ -178,6 +178,8 @@ struct EntryPoint {
+     spec_constants: Vec<SpecializationConstant>,
+     sampling_pairs: FastHashSet<(naga::Handle<Resource>, naga::Handle<Resource>)>,
+     workgroup_size: [u32; 3],
++    /// Bytes of the entry point's `workgroup` globals, as a `u64` since the limit could be `u32::MAX`.
++    workgroup_storage_size: u64,
+     dual_source_blending: bool,
+     task_payload_size: Option<u32>,
+     mesh_info: Option<EntryPointMeshInfo>,
+@@ -295,6 +297,15 @@ pub enum StageError {
+         total_limit: u32,
+         total_limit_desc: &'static str,
+     },
++    #[error(
++        "Workgroup storage size {used} must be less than or equal to \
++        `Limits::{limit_desc}` ({limit})"
++    )]
++    WorkgroupStorageSizeLimitExceeded {
++        used: u64,
++        limit: u32,
++        limit_desc: &'static str,
++    },
+     #[error("Unable to find entry point '{0}'")]
+     MissingEntryPoint(String),
+     #[error("Shader global {0:?} is not available in the pipeline layout")]
+@@ -423,6 +434,7 @@ impl WebGpuError for StageError {
+                 error,
+             } => error.webgpu_error_type(),
+             Self::InvalidWorkgroupSize { .. }
++            | Self::WorkgroupStorageSizeLimitExceeded { .. }
+             | Self::MissingEntryPoint(..)
+             | Self::NoEntryPointFound
+             | Self::MultipleEntryPointsFound
+@@ -1077,12 +1089,21 @@ impl Interface {
+                 );
+             }
+ 
++            let mut workgroup_storage_size = 0u64;
+             for (var_handle, var) in module.global_variables.iter() {
+                 let usage = info[var_handle];
+-                if !usage.is_empty() && var.binding.is_some() {
+-                    ep.resources.push(resource_mapping[&var_handle]);
++                if !usage.is_empty() {
++                    if var.binding.is_some() {
++                        ep.resources.push(resource_mapping[&var_handle]);
++                    }
++                    if var.space == naga::AddressSpace::WorkGroup {
++                        let size = module.types[var.ty].inner.size(module.to_ctx());
++                        workgroup_storage_size = workgroup_storage_size
++                            .saturating_add(u64::from(size).next_multiple_of(16));
++                    }
+                 }
+             }
++            ep.workgroup_storage_size = workgroup_storage_size;
+ 
+             for key in info.sampling_set.iter() {
+                 ep.sampling_pairs
+@@ -1345,6 +1366,16 @@ impl Interface {
+                 .zip(max_workgroup_size_limits.iter())
+                 .any(|(dim, limit)| dim > limit);
+ 
++            if entry_point.workgroup_storage_size
++                > u64::from(self.limits.max_compute_workgroup_storage_size)
++            {
++                return Err(StageError::WorkgroupStorageSizeLimitExceeded {
++                    used: entry_point.workgroup_storage_size,
++                    limit: self.limits.max_compute_workgroup_storage_size,
++                    limit_desc: "max_compute_workgroup_storage_size",
++                });
++            }
++
+             if invalid_total_invocations || dimension_too_large {
+                 return Err(StageError::InvalidWorkgroupSize {
+                     dimensions: entry_point.workgroup_size,

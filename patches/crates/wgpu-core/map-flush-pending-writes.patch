@@ -1,0 +1,38 @@
+diff --git a/src/device/queue.rs b/src/device/queue.rs
+index 3000835..31a1dbc 100644
+--- a/src/device/queue.rs
++++ b/src/device/queue.rs
+@@ -1186,6 +1186,14 @@ impl Queue {
+         }
+     }
+ 
++    /// Submits the pending writes if they write to `buffer`, so that mapping it waits for them.
++    pub fn flush_writes_for_buffer(&self, buffer: &Arc<Buffer>) -> Result<(), QueueSubmitError> {
++        if !self.pending_writes.lock().contains_buffer(buffer) {
++            return Ok(());
++        }
++        self.submit(&[]).map(|_| ()).map_err(|(_, e)| e)
++    }
++
+     pub fn submit(
+         &self,
+         command_buffers: &[Arc<CommandBuffer>],
+diff --git a/src/resource.rs b/src/resource.rs
+index edd1167..0ee2356 100644
+--- a/src/resource.rs
++++ b/src/resource.rs
+@@ -662,6 +662,14 @@ impl Buffer {
+             }
+         }
+ 
++        // Writes that are not submitted yet, such as the copy of a mapping at creation, go
++        // first, so that the mapping waits for them.
++        if let Some(queue) = device.get_queue() {
++            if let Err(queue::QueueSubmitError::Queue(e)) = queue.flush_writes_for_buffer(self) {
++                return Err((op, e.into()));
++            }
++        }
++
+         {
+             let map_state = &mut *self.map_state.lock();
+             *map_state = match *map_state {
