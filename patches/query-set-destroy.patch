@@ -1,0 +1,18 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3023,13 +3023,8 @@
+ 
+ #[no_mangle]
+ pub unsafe extern "C" fn wgpuQuerySetDestroy(query_set: native::WGPUQuerySet) {
+-    let (query_set_id, context) = {
+-        let query_set = query_set.as_ref().expect("query set");
+-        (query_set.id, &query_set.context)
+-    };
+-
+-    // FIXME: we shouldn't be using drop to implement this!
+-    context.query_set_drop(query_set_id);
++    // wgpu-core has no destroy for query sets: the set stays until its last release drops it.
++    query_set.as_ref().expect("query set");
+ }
+ 
+ #[no_mangle]
