@@ -117,6 +117,7 @@ def package(os_name, arch, tag, sha, version, target, out):
     shutil.copy2(SRC / "ffi" / "wgpu.h", include / "wgpu.h")
     copy_licenses(target, stage / "licenses")
     patches = sorted(p.name for p in (ROOT / "patches").glob("*.patch"))
+    patches += sorted(p.relative_to(ROOT / "patches").as_posix() for p in (ROOT / "patches").glob("crates/*/*.patch"))
     info = {"version": version, "sha": sha, "tag": tag, "rid": rid, "os": os_name, "arch": arch, "target": target,
             "libraries": libraries, "patches": patches, "host": platform.machine()}
     if os_name == "macos":

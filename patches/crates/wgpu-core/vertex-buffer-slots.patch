@@ -1,0 +1,525 @@
+diff --git a/src/binding_model.rs b/src/binding_model.rs
+index a49bc73..ed2e029 100644
+--- a/src/binding_model.rs
++++ b/src/binding_model.rs
+@@ -118,15 +118,20 @@ pub enum BindingError {
+         offset: wgt::BufferAddress,
+         buffer_size: u64,
+     },
++    #[error("Unbinding vertex buffer at slot {slot} expects offset to be 0. However an offset of {offset} was provided.")]
++    UnbindingVertexBufferOffsetNotZero { slot: u32, offset: u64 },
++    #[error("Unbinding vertex buffer at slot {slot} expects size to be 0. However a size of {size} was provided.")]
++    UnbindingVertexBufferSizeNotZero { slot: u32, size: u64 },
+ }
+ 
+ impl WebGpuError for BindingError {
+     fn webgpu_error_type(&self) -> ErrorType {
+         match self {
+             Self::DestroyedResource(e) => e.webgpu_error_type(),
+-            Self::BindingRangeTooLarge { .. } | Self::BindingOffsetTooLarge { .. } => {
+-                ErrorType::Validation
+-            }
++            Self::BindingRangeTooLarge { .. }
++            | Self::BindingOffsetTooLarge { .. }
++            | BindingError::UnbindingVertexBufferOffsetNotZero { .. }
++            | BindingError::UnbindingVertexBufferSizeNotZero { .. } => ErrorType::Validation,
+         }
+     }
+ }
+diff --git a/src/command/bundle.rs b/src/command/bundle.rs
+index d26dae8..9a3e928 100644
+--- a/src/command/bundle.rs
++++ b/src/command/bundle.rs
+@@ -655,7 +655,7 @@ fn set_vertex_buffer(
+     state: &mut State,
+     buffer_guard: &crate::storage::Storage<Fallible<Buffer>>,
+     slot: u32,
+-    buffer_id: id::Id<id::markers::Buffer>,
++    buffer_id: Option<id::Id<id::markers::Buffer>>,
+     offset: u64,
+     size: Option<NonZeroU64>,
+ ) -> Result<(), RenderBundleErrorInner> {
+@@ -668,29 +668,53 @@ fn set_vertex_buffer(
+         .into());
+     }
+ 
+-    let buffer = buffer_guard.get(buffer_id).get()?;
++    if let Some(buffer_id) = buffer_id {
++        let buffer = buffer_guard.get(buffer_id).get()?;
+ 
+-    state
+-        .trackers
+-        .buffers
+-        .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
++        state
++            .trackers
++            .buffers
++            .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
+ 
+-    buffer.same_device(&state.device)?;
+-    buffer.check_usage(wgt::BufferUsages::VERTEX)?;
++        buffer.same_device(&state.device)?;
++        buffer.check_usage(wgt::BufferUsages::VERTEX)?;
+ 
+-    if !offset.is_multiple_of(wgt::VERTEX_ALIGNMENT) {
+-        return Err(RenderCommandError::UnalignedVertexBuffer { slot, offset }.into());
++        if !offset.is_multiple_of(wgt::VERTEX_ALIGNMENT) {
++            return Err(RenderCommandError::UnalignedVertexBuffer { slot, offset }.into());
++        }
++        let end = offset + buffer.resolve_binding_size(offset, size)?;
++
++        state
++            .buffer_memory_init_actions
++            .extend(buffer.initialization_status.read().create_action(
++                &buffer,
++                offset..end.get(),
++                MemoryInitKind::NeedsInitializedMemory,
++            ));
++        state.vertex[slot as usize] = Some(VertexState::new(buffer, offset..end.get()));
++    } else {
++        if offset != 0 {
++            return Err(RenderCommandError::from(
++                crate::binding_model::BindingError::UnbindingVertexBufferOffsetNotZero {
++                    slot,
++                    offset,
++                },
++            )
++            .into());
++        }
++        if let Some(size) = size {
++            return Err(RenderCommandError::from(
++                crate::binding_model::BindingError::UnbindingVertexBufferSizeNotZero {
++                    slot,
++                    size: size.get(),
++                },
++            )
++            .into());
++        }
++
++        state.vertex[slot as usize] = None;
+     }
+-    let end = offset + buffer.resolve_binding_size(offset, size)?;
+ 
+-    state
+-        .buffer_memory_init_actions
+-        .extend(buffer.initialization_status.read().create_action(
+-            &buffer,
+-            offset..end.get(),
+-            MemoryInitKind::NeedsInitializedMemory,
+-        ));
+-    state.vertex[slot as usize] = Some(VertexState::new(buffer, offset..end.get()));
+     Ok(())
+ }
+ 
+@@ -1015,7 +1039,7 @@ impl RenderBundle {
+                     offset,
+                     size,
+                 } => {
+-                    let buffer = buffer.try_raw(snatch_guard)?;
++                    let buffer = buffer.as_ref().unwrap().try_raw(snatch_guard)?;
+                     // SAFETY: The binding size was checked against the buffer size
+                     // in `set_vertex_buffer` and again in `VertexState::flush`.
+                     let bb = hal::BufferBinding::new_unchecked(buffer, *offset, *size);
+@@ -1261,7 +1285,7 @@ impl VertexState {
+             self.is_dirty = false;
+             Some(ArcRenderCommand::SetVertexBuffer {
+                 slot,
+-                buffer: self.buffer.clone(),
++                buffer: Some(self.buffer.clone()),
+                 offset: self.range.start,
+                 size: NonZeroU64::new(binding_size),
+             })
+@@ -1277,8 +1301,8 @@ struct PipelineState {
+     pipeline: Arc<RenderPipeline>,
+ 
+     /// How this pipeline's vertex shader traverses each vertex buffer, indexed
+-    /// by vertex buffer slot number.
+-    steps: Vec<VertexStep>,
++    /// by vertex buffer slot number. `None` signifies unused vertex buffer slots.
++    steps: Vec<Option<VertexStep>>,
+ 
+     /// Size of the immediate data ranges this pipeline uses. Copied from the pipeline layout.
+     immediate_size: u32,
+@@ -1407,6 +1431,21 @@ impl State {
+                 .check_compatibility(pipeline.pipeline.as_ref())?;
+             self.binder.check_late_buffer_bindings()?;
+ 
++            // Check all needed vertex buffers have been bound
++            for index in pipeline
++                .steps
++                .iter()
++                .enumerate()
++                .filter_map(|(index, step)| step.map(|_| index))
++            {
++                if self.vertex[index].is_none() {
++                    return Err(DrawError::MissingVertexBuffer {
++                        pipeline: pipeline.pipeline.error_ident(),
++                        index,
++                    });
++                }
++            }
++
+             if family == DrawCommandFamily::DrawIndexed {
+                 let pipeline = &pipeline.pipeline;
+                 let index_format = match &self.index {
+@@ -1585,7 +1624,7 @@ pub mod bundle_ffi {
+     pub fn wgpu_render_bundle_set_vertex_buffer(
+         bundle: &mut RenderBundleEncoder,
+         slot: u32,
+-        buffer_id: id::BufferId,
++        buffer_id: Option<id::BufferId>,
+         offset: BufferAddress,
+         size: Option<BufferSize>,
+     ) {
+diff --git a/src/command/draw.rs b/src/command/draw.rs
+index 642ba95..af77c21 100644
+--- a/src/command/draw.rs
++++ b/src/command/draw.rs
+@@ -26,7 +26,7 @@ pub enum DrawError {
+     #[error("Currently set {pipeline} requires vertex buffer {index} to be set")]
+     MissingVertexBuffer {
+         pipeline: ResourceErrorIdent,
+-        index: u32,
++        index: usize,
+     },
+     #[error("Index buffer must be set")]
+     MissingIndexBuffer,
+diff --git a/src/command/render.rs b/src/command/render.rs
+index b9a2fa4..b62b5c2 100644
+--- a/src/command/render.rs
++++ b/src/command/render.rs
+@@ -409,7 +409,7 @@ pub(crate) struct VertexLimits {
+ impl VertexLimits {
+     pub(crate) fn new(
+         buffer_sizes: impl Iterator<Item = Option<BufferAddress>>,
+-        pipeline_steps: &[VertexStep],
++        pipeline_steps: &[Option<VertexStep>],
+     ) -> Self {
+         // Implements the validation from https://gpuweb.github.io/gpuweb/#dom-gpurendercommandsmixin-draw
+         // Except that the formula is shuffled to extract the number of vertices in order
+@@ -423,6 +423,10 @@ impl VertexLimits {
+         let mut instance_limit_slot = 0;
+ 
+         for (idx, (buffer_size, step)) in buffer_sizes.zip(pipeline_steps).enumerate() {
++            let Some(step) = step else {
++                continue;
++            };
++
+             let Some(buffer_size) = buffer_size else {
+                 // Missing required vertex buffer
+                 return Self::default();
+@@ -511,7 +515,7 @@ struct VertexState {
+ }
+ 
+ impl VertexState {
+-    fn update_limits(&mut self, pipeline_steps: &[VertexStep]) {
++    fn update_limits(&mut self, pipeline_steps: &[Option<VertexStep>]) {
+         self.limits = VertexLimits::new(self.buffer_sizes.iter().copied(), pipeline_steps);
+     }
+ }
+@@ -542,19 +546,19 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
+                 return Err(DrawError::MissingBlendConstant);
+             }
+ 
+-            // Determine how many vertex buffers have already been bound
+-            let vertex_buffer_count = self
+-                .vertex
+-                .buffer_sizes
++            // Check all needed vertex buffers have been bound
++            for index in pipeline
++                .vertex_steps
+                 .iter()
+-                .take_while(|v| v.is_some())
+-                .count() as u32;
+-            // Compare with the needed quantity
+-            if vertex_buffer_count < pipeline.vertex_steps.len() as u32 {
+-                return Err(DrawError::MissingVertexBuffer {
+-                    pipeline: pipeline.error_ident(),
+-                    index: vertex_buffer_count,
+-                });
++                .enumerate()
++                .filter_map(|(index, step)| step.map(|_| index))
++            {
++                if self.vertex.buffer_sizes[index].is_none() {
++                    return Err(DrawError::MissingVertexBuffer {
++                        pipeline: pipeline.error_ident(),
++                        index,
++                    });
++                }
+             }
+ 
+             if family == DrawCommandFamily::DrawIndexed {
+@@ -2452,22 +2456,18 @@ fn set_vertex_buffer(
+     state: &mut State,
+     device: &Arc<Device>,
+     slot: u32,
+-    buffer: Arc<crate::resource::Buffer>,
++    buffer: Option<Arc<crate::resource::Buffer>>,
+     offset: u64,
+     size: Option<BufferSize>,
+ ) -> Result<(), RenderPassErrorInner> {
+-    api_log!(
+-        "RenderPass::set_vertex_buffer {slot} {}",
+-        buffer.error_ident()
+-    );
+-
+-    state
+-        .pass
+-        .scope
+-        .buffers
+-        .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
+-
+-    buffer.same_device(device)?;
++    if let Some(ref buffer) = buffer {
++        api_log!(
++            "RenderPass::set_vertex_buffer {slot} {}",
++            buffer.error_ident()
++        );
++    } else {
++        api_log!("RenderPass::set_vertex_buffer {slot} None");
++    }
+ 
+     let max_vertex_buffers = state.pass.base.device.limits.max_vertex_buffers;
+     if slot >= max_vertex_buffers {
+@@ -2478,30 +2478,65 @@ fn set_vertex_buffer(
+         .into());
+     }
+ 
+-    buffer.check_usage(BufferUsages::VERTEX)?;
++    if let Some(buffer) = buffer {
++        buffer.same_device(device)?;
++        buffer.check_usage(BufferUsages::VERTEX)?;
+ 
+-    if !offset.is_multiple_of(wgt::VERTEX_ALIGNMENT) {
+-        return Err(RenderCommandError::UnalignedVertexBuffer { slot, offset }.into());
+-    }
+-    let (binding, buffer_size) = buffer
+-        .binding(offset, size, state.pass.base.snatch_guard)
+-        .map_err(RenderCommandError::from)?;
+-    state.vertex.buffer_sizes[slot as usize] = Some(buffer_size);
++        if !offset.is_multiple_of(wgt::VERTEX_ALIGNMENT) {
++            return Err(RenderCommandError::UnalignedVertexBuffer { slot, offset }.into());
++        }
++        let (binding, buffer_size) = buffer
++            .binding(offset, size, state.pass.base.snatch_guard)
++            .map_err(RenderCommandError::from)?;
+ 
+-    state.pass.base.buffer_memory_init_actions.extend(
+-        buffer.initialization_status.read().create_action(
+-            &buffer,
+-            offset..(offset + buffer_size),
+-            MemoryInitKind::NeedsInitializedMemory,
+-        ),
+-    );
++        state
++            .pass
++            .scope
++            .buffers
++            .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
+ 
+-    unsafe {
+-        hal::DynCommandEncoder::set_vertex_buffer(state.pass.base.raw_encoder, slot, binding);
+-    }
+-    if let Some(pipeline) = state.pipeline.as_ref() {
+-        state.vertex.update_limits(&pipeline.vertex_steps);
++        state.vertex.buffer_sizes[slot as usize] = Some(buffer_size);
++        if let Some(pipeline) = state.pipeline.as_ref() {
++            state.vertex.update_limits(&pipeline.vertex_steps);
++        }
++
++        state.pass.base.buffer_memory_init_actions.extend(
++            buffer.initialization_status.read().create_action(
++                &buffer,
++                offset..(offset + buffer_size),
++                MemoryInitKind::NeedsInitializedMemory,
++            ),
++        );
++
++        unsafe {
++            hal::DynCommandEncoder::set_vertex_buffer(state.pass.base.raw_encoder, slot, binding);
++        }
++    } else {
++        if offset != 0 {
++            return Err(RenderCommandError::from(
++                crate::binding_model::BindingError::UnbindingVertexBufferOffsetNotZero {
++                    slot,
++                    offset,
++                },
++            )
++            .into());
++        }
++        if let Some(size) = size {
++            return Err(RenderCommandError::from(
++                crate::binding_model::BindingError::UnbindingVertexBufferSizeNotZero {
++                    slot,
++                    size: size.get(),
++                },
++            )
++            .into());
++        }
++
++        state.vertex.buffer_sizes[slot as usize] = None;
++        if let Some(pipeline) = state.pipeline.as_ref() {
++            state.vertex.update_limits(&pipeline.vertex_steps);
++        }
+     }
++
+     Ok(())
+ }
+ 
+@@ -3255,16 +3290,22 @@ impl Global {
+         &self,
+         pass: &mut RenderPass,
+         slot: u32,
+-        buffer_id: id::BufferId,
++        buffer_id: Option<id::BufferId>,
+         offset: BufferAddress,
+         size: Option<BufferSize>,
+     ) -> Result<(), PassStateError> {
+         let scope = PassErrorScope::SetVertexBuffer;
+         let base = pass_base!(pass, scope);
+ 
++        let buffer = if let Some(buffer_id) = buffer_id {
++            Some(pass_try!(base, scope, self.resolve_buffer_id(buffer_id)))
++        } else {
++            None
++        };
++
+         base.commands.push(ArcRenderCommand::SetVertexBuffer {
+             slot,
+-            buffer: pass_try!(base, scope, self.resolve_buffer_id(buffer_id)),
++            buffer,
+             offset,
+             size,
+         });
+diff --git a/src/command/render_command.rs b/src/command/render_command.rs
+index aa0068c..962b3bd 100644
+--- a/src/command/render_command.rs
++++ b/src/command/render_command.rs
+@@ -27,7 +27,7 @@ pub enum RenderCommand<R: ReferenceType> {
+     },
+     SetVertexBuffer {
+         slot: u32,
+-        buffer: R::Buffer,
++        buffer: Option<R::Buffer>,
+         offset: BufferAddress,
+         size: Option<BufferSize>,
+     },
+diff --git a/src/device/resource.rs b/src/device/resource.rs
+index 73043f2..f71e06a 100644
+--- a/src/device/resource.rs
++++ b/src/device/resource.rs
+@@ -4002,15 +4002,28 @@ impl Device {
+         let mut validated_stages = wgt::ShaderStages::empty();
+ 
+         let mut vertex_steps;
+-        let mut vertex_buffers;
++        let mut hal_vertex_buffer_layouts;
+         let mut total_attributes;
+         let mut dual_source_blending = false;
+         let mut has_depth_attachment = false;
+         if let pipeline::RenderPipelineVertexProcessor::Vertex(ref vertex) = desc.vertex {
++            if vertex.buffers.len() > self.limits.max_vertex_buffers as usize {
++                return Err(pipeline::CreateRenderPipelineError::TooManyVertexBuffers {
++                    given: vertex.buffers.len() as u32,
++                    limit: self.limits.max_vertex_buffers,
++                });
++            }
++
+             vertex_steps = Vec::with_capacity(vertex.buffers.len());
+-            vertex_buffers = Vec::with_capacity(vertex.buffers.len());
++            hal_vertex_buffer_layouts = Vec::with_capacity(vertex.buffers.len());
+             total_attributes = 0;
+             for (i, vb_state) in vertex.buffers.iter().enumerate() {
++                let Some(vb_state) = vb_state else {
++                    vertex_steps.push(None);
++                    hal_vertex_buffer_layouts.push(None);
++                    continue;
++                };
++
+                 // https://gpuweb.github.io/gpuweb/#abstract-opdef-validating-gpuvertexbufferlayout
+ 
+                 if vb_state.array_stride > self.limits.max_vertex_buffer_array_stride as u64 {
+@@ -4066,18 +4079,20 @@ impl Device {
+ 
+                     last_stride = last_stride.max(attribute_stride);
+                 }
+-                vertex_steps.push(pipeline::VertexStep {
++
++                vertex_steps.push(Some(pipeline::VertexStep {
+                     stride: vb_state.array_stride,
+                     last_stride,
+                     mode: vb_state.step_mode,
+-                });
+-                if vb_state.attributes.is_empty() {
+-                    continue;
+-                }
+-                vertex_buffers.push(hal::VertexBufferLayout {
+-                    array_stride: vb_state.array_stride,
+-                    step_mode: vb_state.step_mode,
+-                    attributes: vb_state.attributes.as_ref(),
++                }));
++                hal_vertex_buffer_layouts.push(if vb_state.attributes.is_empty() {
++                    None
++                } else {
++                    Some(hal::VertexBufferLayout {
++                        array_stride: vb_state.array_stride,
++                        step_mode: vb_state.step_mode,
++                        attributes: vb_state.attributes.as_ref(),
++                    })
+                 });
+ 
+                 for attribute in vb_state.attributes.iter() {
+@@ -4112,12 +4127,6 @@ impl Device {
+                 total_attributes += vb_state.attributes.len();
+             }
+ 
+-            if vertex_buffers.len() > self.limits.max_vertex_buffers as usize {
+-                return Err(pipeline::CreateRenderPipelineError::TooManyVertexBuffers {
+-                    given: vertex_buffers.len() as u32,
+-                    limit: self.limits.max_vertex_buffers,
+-                });
+-            }
+             if total_attributes > self.limits.max_vertex_attributes as usize {
+                 return Err(
+                     pipeline::CreateRenderPipelineError::TooManyVertexAttributes {
+@@ -4128,7 +4137,7 @@ impl Device {
+             }
+         } else {
+             vertex_steps = Vec::new();
+-            vertex_buffers = Vec::new();
++            hal_vertex_buffer_layouts = Vec::new();
+         };
+ 
+         if desc.primitive.strip_index_format.is_some() && !desc.primitive.topology.is_strip() {
+@@ -4653,7 +4662,7 @@ impl Device {
+                 layout: pipeline_layout.raw(),
+                 vertex_processor: match vertex_stage {
+                     Some(vertex_stage) => hal::VertexProcessor::Standard {
+-                        vertex_buffers: &vertex_buffers,
++                        vertex_buffers: &hal_vertex_buffer_layouts,
+                         vertex_stage,
+                     },
+                     None => hal::VertexProcessor::Mesh {
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+index a9d3ad0..4e63a19 100644
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -395,7 +395,7 @@ pub struct VertexState<'a, SM = ShaderModuleId> {
+     /// The compiled vertex stage and its entry point.
+     pub stage: ProgrammableStageDescriptor<'a, SM>,
+     /// The format of any vertex buffers used with this pipeline.
+-    pub buffers: Cow<'a, [VertexBufferLayout<'a>]>,
++    pub buffers: Cow<'a, [Option<VertexBufferLayout<'a>>]>,
+ }
+ 
+ /// cbindgen:ignore
+@@ -813,7 +813,7 @@ pub struct RenderPipeline {
+     pub(crate) flags: PipelineFlags,
+     pub(crate) topology: wgt::PrimitiveTopology,
+     pub(crate) strip_index_format: Option<wgt::IndexFormat>,
+-    pub(crate) vertex_steps: Vec<VertexStep>,
++    pub(crate) vertex_steps: Vec<Option<VertexStep>>,
+     pub(crate) late_sized_buffer_groups: ArrayVec<LateSizedBufferGroup, { hal::MAX_BIND_GROUPS }>,
+     /// The `label` from the descriptor used to create the resource.
+     pub(crate) label: String,
