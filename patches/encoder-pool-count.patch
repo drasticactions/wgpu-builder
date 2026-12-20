@@ -1,0 +1,34 @@
+diff --git a/ffi/wgpu.h b/ffi/wgpu.h
+index d57e07c..3afa11c 100644
+--- a/ffi/wgpu.h
++++ b/ffi/wgpu.h
+@@ -1487,6 +1487,9 @@ extern "C"
+ 
+     // Returns true if the queue is empty, or false if there are more queue submissions still in flight.
+     WGPUBool wgpuDevicePoll(WGPUDevice device, WGPUBool wait, WGPU_NULLABLE WGPUSubmissionIndex const *submissionIndex);
++
++    // The number of free command encoders that the device keeps for reuse.
++    uint32_t wgpuDeviceGetPooledCommandEncoderCount(WGPUDevice device);
+     WGPUShaderModule wgpuDeviceCreateShaderModuleSpirV(WGPUDevice device, WGPUShaderModuleDescriptorSpirV const *descriptor);
+ 
+     void wgpuSetLogCallback(WGPULogCallback callback, void *userdata);
+diff --git a/src/lib.rs b/src/lib.rs
+index 978f19f..ca8c141 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2637,6 +2637,15 @@ pub unsafe extern "C" fn wgpuSupportedFeaturesFreeMembers(
+     }
+ }
+ 
++#[no_mangle]
++pub unsafe extern "C" fn wgpuDeviceGetPooledCommandEncoderCount(device: native::WGPUDevice) -> u32 {
++    let (device_id, context) = {
++        let device = device.as_ref().expect("invalid device");
++        (device.id, &device.context)
++    };
++    context.device_pooled_command_encoder_count(device_id) as u32
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn wgpuDeviceGetLimits(
+     device: native::WGPUDevice,

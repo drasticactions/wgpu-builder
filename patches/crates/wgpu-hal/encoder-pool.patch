@@ -1,0 +1,14 @@
+diff --git a/src/vulkan/command.rs b/src/vulkan/command.rs
+index fda5ba8..20e33fe 100644
+--- a/src/vulkan/command.rs
++++ b/src/vulkan/command.rs
+@@ -4,7 +4,8 @@ use ash::vk;
+ use core::{mem, ops::Range};
+ use hashbrown::hash_map::Entry;
+ 
+-const ALLOCATION_GRANULARITY: u32 = 16;
++// One at a time: a pooled encoder keeps every command buffer that it ever allocated.
++const ALLOCATION_GRANULARITY: u32 = 1;
+ const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+ 
+ impl super::Texture {

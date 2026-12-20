@@ -1,0 +1,50 @@
+diff --git a/src/command/allocator.rs b/src/command/allocator.rs
+index 21b81c9..a8441e3 100644
+--- a/src/command/allocator.rs
++++ b/src/command/allocator.rs
+@@ -2,6 +2,9 @@ use alloc::{boxed::Box, vec::Vec};
+ 
+ use crate::lock::{rank, Mutex};
+ 
++/// The most free encoders a device keeps; more would only keep the memory of a past peak.
++const MAX_FREE_ENCODERS: usize = 16;
++
+ /// A pool of free [`wgpu_hal::CommandEncoder`]s, owned by a `Device`.
+ ///
+ /// Each encoder in this list is in the "closed" state.
+@@ -44,9 +47,16 @@ impl CommandAllocator {
+         }
+     }
+ 
+-    /// Add `encoder` back to the free pool.
++    /// Add `encoder` back to the free pool, or drop it when the pool is full.
+     pub(crate) fn release_encoder(&self, encoder: Box<dyn hal::DynCommandEncoder>) {
+         let mut free_encoders = self.free_encoders.lock();
+-        free_encoders.push(encoder);
++        if free_encoders.len() < MAX_FREE_ENCODERS {
++            free_encoders.push(encoder);
++        }
++    }
++
++    /// The number of free encoders in the pool.
++    pub(crate) fn free_count(&self) -> usize {
++        self.free_encoders.lock().len()
+     }
+ }
+diff --git a/src/device/global.rs b/src/device/global.rs
+index 4c76fa6..1ffb184 100644
+--- a/src/device/global.rs
++++ b/src/device/global.rs
+@@ -87,6 +87,12 @@ impl Global {
+         device.limits.clone()
+     }
+ 
++    /// The number of free command encoders that the device keeps for reuse.
++    pub fn device_pooled_command_encoder_count(&self, device_id: DeviceId) -> usize {
++        let device = self.hub.devices.get(device_id);
++        device.command_allocator.free_count()
++    }
++
+     pub fn device_adapter_info(&self, device_id: DeviceId) -> wgt::AdapterInfo {
+         let device = self.hub.devices.get(device_id);
+         device.adapter.get_info()
