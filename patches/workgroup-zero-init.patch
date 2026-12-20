@@ -1,0 +1,31 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2128,8 +2128,8 @@
+                 )
+             })
+             .collect(),
+-            // TODO(wgpu.h)
+-            zero_initialize_workgroup_memory: false,
++            // WebGPU zero-initializes workgroup memory.
++            zero_initialize_workgroup_memory: true,
+         },
+         // TODO(wgpu.h)
+         cache: None,
+@@ -2294,7 +2294,7 @@
+                     })
+                     .collect(),
+                 // TODO(wgpu.h)
+-                zero_initialize_workgroup_memory: false,
++                zero_initialize_workgroup_memory: true,
+             },
+             buffers: Cow::Owned(
+                 make_slice(descriptor.vertex.buffers, descriptor.vertex.bufferCount)
+@@ -2391,7 +2391,7 @@
+                         })
+                         .collect(),
+                     // TODO(wgpu.h)
+-                    zero_initialize_workgroup_memory: false,
++                    zero_initialize_workgroup_memory: true,
+                 },
+                 targets: Cow::Owned(
+                     make_slice(fragment.targets, fragment.targetCount)
