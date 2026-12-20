@@ -1,0 +1,22 @@
+--- a/src/conv.rs
++++ b/src/conv.rs
+@@ -152,8 +152,18 @@
+     IncrementWrap,
+     DecrementWrap
+ );
++/// Maps a vertex format, also the one whose C and Rust names differ.
++#[inline]
++pub fn map_vertex_format(
++    value: native::WGPUVertexFormat,
++) -> Result<wgt::VertexFormat, native::WGPUVertexFormat> {
++    match value {
++        native::WGPUVertexFormat_Unorm8x4BGRA => Ok(wgt::VertexFormat::Unorm8x4Bgra),
++        x => map_vertex_format_by_name(x),
++    }
++}
+ map_enum!(
+-    map_vertex_format,
++    map_vertex_format_by_name,
+     WGPUVertexFormat,
+     wgt::VertexFormat,
+     Uint8,
