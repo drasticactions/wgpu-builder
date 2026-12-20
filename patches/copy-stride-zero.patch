@@ -1,0 +1,19 @@
+diff --git a/src/conv.rs b/src/conv.rs
+index f7e51f9..d4ed598 100644
+--- a/src/conv.rs
++++ b/src/conv.rs
+@@ -819,13 +819,12 @@ pub fn map_texture_data_layout(
+ ) -> wgt::TexelCopyBufferLayout {
+     wgt::TexelCopyBufferLayout {
+         offset: native.offset,
++        // Zero is a stride like any other, valid for rows or images that hold no bytes.
+         bytes_per_row: match native.bytesPerRow {
+-            0 => panic!("invalid bytesPerRow"),
+             native::WGPU_COPY_STRIDE_UNDEFINED => None,
+             _ => Some(native.bytesPerRow),
+         },
+         rows_per_image: match native.rowsPerImage {
+-            0 => panic!("invalid rowsPerImage"),
+             native::WGPU_COPY_STRIDE_UNDEFINED => None,
+             _ => Some(native.rowsPerImage),
+         },
