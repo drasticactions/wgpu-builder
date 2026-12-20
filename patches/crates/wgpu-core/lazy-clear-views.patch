@@ -1,0 +1,290 @@
+diff --git a/src/command/clear.rs b/src/command/clear.rs
+index b8c1d9f..f4ef513 100644
+--- a/src/command/clear.rs
++++ b/src/command/clear.rs
+@@ -354,11 +354,11 @@ pub(crate) fn clear_texture<T: TextureTrackerSetSingle>(
+         ),
+         TextureClearMode::Surface { .. } => {
+             drop(clear_mode);
+-            clear_texture_via_render_passes(dst_texture, range, true, encoder, instance_flags)?
++            clear_texture_via_render_passes(dst_texture, dst_raw, range, true, encoder, instance_flags)?
+         }
+         TextureClearMode::RenderPass { is_color, .. } => {
+             drop(clear_mode);
+-            clear_texture_via_render_passes(dst_texture, range, is_color, encoder, instance_flags)?
++            clear_texture_via_render_passes(dst_texture, dst_raw, range, is_color, encoder, instance_flags)?
+         }
+         TextureClearMode::None => {
+             return Err(ClearError::NoValidTextureClearMode(
+@@ -467,6 +467,7 @@ fn clear_texture_via_buffer_copies(
+ 
+ fn clear_texture_via_render_passes(
+     dst_texture: &Texture,
++    dst_raw: &dyn hal::DynTexture,
+     range: TextureInitRange,
+     is_color: bool,
+     encoder: &mut dyn hal::DynCommandEncoder,
+@@ -489,12 +490,12 @@ fn clear_texture_via_render_passes(
+             let (color_attachments, depth_stencil_attachment) = if is_color {
+                 color_attachments_tmp = [Some(hal::ColorAttachment {
+                     target: hal::Attachment {
+-                        view: Texture::get_clear_view(
++                        view: dst_texture.get_clear_view(
+                             &clear_mode,
+-                            &dst_texture.desc,
++                            dst_raw,
+                             mip_level,
+                             depth_or_layer,
+-                        ),
++                        )?,
+                         usage: wgt::TextureUses::COLOR_TARGET,
+                     },
+                     depth_slice: None,
+@@ -508,12 +509,12 @@ fn clear_texture_via_render_passes(
+                     &[][..],
+                     Some(hal::DepthStencilAttachment {
+                         target: hal::Attachment {
+-                            view: Texture::get_clear_view(
++                            view: dst_texture.get_clear_view(
+                                 &clear_mode,
+-                                &dst_texture.desc,
++                                dst_raw,
+                                 mip_level,
+                                 depth_or_layer,
+-                            ),
++                            )?,
+                             usage: wgt::TextureUses::DEPTH_STENCIL_WRITE,
+                         },
+                         depth_ops: hal::AttachmentOps::STORE | hal::AttachmentOps::LOAD_CLEAR,
+diff --git a/src/device/global.rs b/src/device/global.rs
+index 1ffb184..06d2c6c 100644
+--- a/src/device/global.rs
++++ b/src/device/global.rs
+@@ -93,6 +93,11 @@ impl Global {
+         device.command_allocator.free_count()
+     }
+ 
++    /// The number of clear views that the texture has made so far.
++    pub fn texture_clear_view_count(&self, texture_id: id::TextureId) -> usize {
++        self.hub.textures.get(texture_id).get().map_or(0, |texture| texture.clear_view_count())
++    }
++
+     pub fn device_adapter_info(&self, device_id: DeviceId) -> wgt::AdapterInfo {
+         let device = self.hub.devices.get(device_id);
+         device.adapter.get_info()
+diff --git a/src/device/resource.rs b/src/device/resource.rs
+index f71e06a..769522c 100644
+--- a/src/device/resource.rs
++++ b/src/device/resource.rs
+@@ -15,7 +15,7 @@ use hal::ShouldBeNonZeroExt;
+ 
+ use arrayvec::ArrayVec;
+ use bitflags::Flags;
+-use smallvec::SmallVec;
++use once_cell::sync::OnceCell;
+ use wgt::{
+     math::align_to, DeviceLostReason, TextureFormat, TextureSampleType, TextureSelector,
+     TextureViewDimension,
+@@ -1632,55 +1632,11 @@ impl Device {
+             .intersects(wgt::TextureUses::DEPTH_STENCIL_WRITE | wgt::TextureUses::COLOR_TARGET)
+             && desc.dimension == wgt::TextureDimension::D2
+         {
+-            let (is_color, usage) = if desc.format.is_depth_stencil_format() {
+-                (false, wgt::TextureUses::DEPTH_STENCIL_WRITE)
+-            } else {
+-                (true, wgt::TextureUses::COLOR_TARGET)
+-            };
+-
+-            let clear_label = hal_label(
+-                Some("(wgpu internal) clear texture view"),
+-                self.instance_flags,
+-            );
+-
+-            let mut clear_views = SmallVec::new();
+-            for mip_level in 0..desc.mip_level_count {
+-                for array_layer in 0..desc.size.depth_or_array_layers {
+-                    macro_rules! push_clear_view {
+-                        ($format:expr, $aspect:expr) => {
+-                            let desc = hal::TextureViewDescriptor {
+-                                label: clear_label,
+-                                format: $format,
+-                                dimension: TextureViewDimension::D2,
+-                                usage,
+-                                range: wgt::ImageSubresourceRange {
+-                                    aspect: $aspect,
+-                                    base_mip_level: mip_level,
+-                                    mip_level_count: Some(1),
+-                                    base_array_layer: array_layer,
+-                                    array_layer_count: Some(1),
+-                                },
+-                            };
+-                            clear_views.push(ManuallyDrop::new(
+-                                unsafe {
+-                                    self.raw().create_texture_view(raw_texture.as_ref(), &desc)
+-                                }
+-                                .map_err(|e| self.handle_hal_error(e))?,
+-                            ));
+-                        };
+-                    }
+-
+-                    if let Some(planes) = desc.format.planes() {
+-                        for plane in 0..planes {
+-                            let aspect = wgt::TextureAspect::from_plane(plane).unwrap();
+-                            let format = desc.format.aspect_specific_format(aspect).unwrap();
+-                            push_clear_view!(format, aspect);
+-                        }
+-                    } else {
+-                        push_clear_view!(desc.format, wgt::TextureAspect::All);
+-                    }
+-                }
+-            }
++            let is_color = !desc.format.is_depth_stencil_format();
++            let planes = desc.format.planes().unwrap_or(1);
++            let clear_views = (0..desc.mip_level_count * desc.size.depth_or_array_layers * planes)
++                .map(|_| OnceCell::new())
++                .collect();
+             resource::TextureClearMode::RenderPass {
+                 clear_views,
+                 is_color,
+diff --git a/src/resource.rs b/src/resource.rs
+index e609b96..edd1167 100644
+--- a/src/resource.rs
++++ b/src/resource.rs
+@@ -7,6 +7,7 @@ use core::{
+     ops::Range,
+     ptr::NonNull,
+ };
++use once_cell::sync::OnceCell;
+ use smallvec::SmallVec;
+ use thiserror::Error;
+ use wgt::{
+@@ -1265,9 +1266,9 @@ impl TextureInner {
+ #[derive(Debug)]
+ pub enum TextureClearMode {
+     BufferCopy,
+-    // View for clear via RenderPass for every subsurface (mip/layer/slice)
++    // View for clear via RenderPass for every subsurface (mip/layer/slice), made on first use
+     RenderPass {
+-        clear_views: SmallVec<[ManuallyDrop<Box<dyn hal::DynTextureView>>; 1]>,
++        clear_views: SmallVec<[OnceCell<Box<dyn hal::DynTextureView>>; 1]>,
+         is_color: bool,
+     },
+     Surface {
+@@ -1365,12 +1366,8 @@ impl Drop for Texture {
+                 ref mut clear_views,
+                 ..
+             } => {
+-                clear_views.iter_mut().for_each(|clear_view| {
+-                    // SAFETY: We are in the Drop impl and we don't use clear_view anymore after this point.
+-                    let raw = unsafe { ManuallyDrop::take(clear_view) };
+-                    unsafe {
+-                        self.device.raw().destroy_texture_view(raw);
+-                    }
++                clear_views.iter_mut().filter_map(OnceCell::take).for_each(|raw| unsafe {
++                    self.device.raw().destroy_texture_view(raw);
+                 });
+             }
+             _ => {}
+@@ -1413,13 +1410,16 @@ impl Texture {
+             .ok_or_else(|| DestroyedResourceError(self.error_ident()))
+     }
+ 
++    /// The clear view of a subresource, made the first time a clear needs it.
+     pub(crate) fn get_clear_view<'a>(
++        &self,
+         clear_mode: &'a TextureClearMode,
+-        desc: &'a wgt::TextureDescriptor<(), Vec<wgt::TextureFormat>>,
++        raw_texture: &dyn hal::DynTexture,
+         mip_level: u32,
+         depth_or_layer: u32,
+-    ) -> &'a dyn hal::DynTextureView {
+-        match *clear_mode {
++    ) -> Result<&'a dyn hal::DynTextureView, DeviceError> {
++        let desc = &self.desc;
++        Ok(match *clear_mode {
+             TextureClearMode::BufferCopy => {
+                 panic!("Given texture is cleared with buffer copies, not render passes")
+             }
+@@ -1428,7 +1428,8 @@ impl Texture {
+             }
+             TextureClearMode::Surface { ref clear_view, .. } => clear_view.as_ref(),
+             TextureClearMode::RenderPass {
+-                ref clear_views, ..
++                ref clear_views,
++                is_color,
+             } => {
+                 let index = if desc.dimension == wgt::TextureDimension::D3 {
+                     (0..mip_level).fold(0, |acc, mip| {
+@@ -1437,8 +1438,61 @@ impl Texture {
+                 } else {
+                     mip_level * desc.size.depth_or_array_layers
+                 } + depth_or_layer;
+-                clear_views[index as usize].as_ref()
++                clear_views[index as usize]
++                    .get_or_try_init(|| self.create_clear_view(raw_texture, is_color, index))?
++                    .as_ref()
+             }
++        })
++    }
++
++    /// Makes the clear view at `index`, laid out by mip level, then array layer, then plane.
++    fn create_clear_view(
++        &self,
++        raw_texture: &dyn hal::DynTexture,
++        is_color: bool,
++        index: u32,
++    ) -> Result<Box<dyn hal::DynTextureView>, DeviceError> {
++        let format = self.desc.format;
++        let planes = format.planes().unwrap_or(1);
++        let layers = self.desc.size.depth_or_array_layers;
++        let (aspect, format) = if format.planes().is_some() {
++            let aspect = wgt::TextureAspect::from_plane(index % planes).unwrap();
++            (aspect, format.aspect_specific_format(aspect).unwrap())
++        } else {
++            (wgt::TextureAspect::All, format)
++        };
++        let desc = hal::TextureViewDescriptor {
++            label: hal_label(
++                Some("(wgpu internal) clear texture view"),
++                self.device.instance_flags,
++            ),
++            format,
++            dimension: wgt::TextureViewDimension::D2,
++            usage: if is_color {
++                wgt::TextureUses::COLOR_TARGET
++            } else {
++                wgt::TextureUses::DEPTH_STENCIL_WRITE
++            },
++            range: wgt::ImageSubresourceRange {
++                aspect,
++                base_mip_level: index / planes / layers,
++                mip_level_count: Some(1),
++                base_array_layer: index / planes % layers,
++                array_layer_count: Some(1),
++            },
++        };
++        unsafe { self.device.raw().create_texture_view(raw_texture, &desc) }
++            .map_err(|e| self.device.handle_hal_error(e))
++    }
++
++    /// The number of clear views made so far.
++    pub(crate) fn clear_view_count(&self) -> usize {
++        match *self.clear_mode.read() {
++            TextureClearMode::RenderPass {
++                ref clear_views, ..
++            } => clear_views.iter().filter(|view| view.get().is_some()).count(),
++            TextureClearMode::Surface { .. } => 1,
++            _ => 0,
+         }
+     }
+ 
+@@ -1522,8 +1576,7 @@ impl Drop for DestroyedTexture {
+ 
+         match mem::replace(&mut self.clear_mode, TextureClearMode::None) {
+             TextureClearMode::RenderPass { clear_views, .. } => {
+-                for clear_view in clear_views {
+-                    let raw = ManuallyDrop::into_inner(clear_view);
++                for raw in clear_views.into_iter().filter_map(OnceCell::into_inner) {
+                     unsafe { self.device.raw().destroy_texture_view(raw) };
+                 }
+             }

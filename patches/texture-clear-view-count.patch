@@ -1,0 +1,34 @@
+diff --git a/ffi/wgpu.h b/ffi/wgpu.h
+index 952bfb2..612e308 100644
+--- a/ffi/wgpu.h
++++ b/ffi/wgpu.h
+@@ -1490,6 +1490,9 @@ extern "C"
+ 
+     // The number of free command encoders that the device keeps for reuse.
+     uint32_t wgpuDeviceGetPooledCommandEncoderCount(WGPUDevice device);
++
++    // The number of views the texture has made to clear its subresources.
++    uint32_t wgpuTextureGetClearViewCount(WGPUTexture texture);
+     WGPUShaderModule wgpuDeviceCreateShaderModuleSpirV(WGPUDevice device, WGPUShaderModuleDescriptorSpirV const *descriptor);
+ 
+     void wgpuSetLogCallback(WGPULogCallback callback, void *userdata);
+diff --git a/src/lib.rs b/src/lib.rs
+index 172cec7..0c84443 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4344,6 +4344,15 @@ pub unsafe extern "C" fn wgpuTextureDestroy(texture: native::WGPUTexture) {
+     context.texture_destroy(texture_id);
+ }
+ 
++#[no_mangle]
++pub unsafe extern "C" fn wgpuTextureGetClearViewCount(texture: native::WGPUTexture) -> u32 {
++    let (texture_id, context) = {
++        let texture = texture.as_ref().expect("invalid texture");
++        (texture.id, &texture.context)
++    };
++    context.texture_clear_view_count(texture_id) as u32
++}
++
+ #[no_mangle]
+ pub unsafe extern "C" fn wgpuTextureGetDepthOrArrayLayers(texture: native::WGPUTexture) -> u32 {
+     let texture = texture.as_ref().expect("invalid texture");
