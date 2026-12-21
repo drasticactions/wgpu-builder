@@ -30,6 +30,8 @@ LIBRARIES = {
     "windows": ["wgpu_native.dll", "wgpu_native.dll.lib", "wgpu_native.lib", "wgpu_native.pdb"],
 }
 MACOS_DEPLOYMENT_TARGET = "13.0"
+# Pinned so that every build has the same std: naga evaluates WGSL constants with std's float functions.
+RUST_TOOLCHAIN = "1.100.1"
 
 
 def run(args, cwd=None, env=None, capture=False):
@@ -59,6 +61,7 @@ def windows_libclang(arch):
 def build(os_name, arch):
     target = TARGETS[(os_name, arch)]
     env = dict(os.environ)
+    env["RUSTUP_TOOLCHAIN"] = RUST_TOOLCHAIN
     if os_name == "macos":
         env["MACOSX_DEPLOYMENT_TARGET"] = MACOS_DEPLOYMENT_TARGET
     if os_name == "windows":
